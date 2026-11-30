@@ -277,27 +277,27 @@ export default class Prs extends View {
     const color = pr.state === "MERGED" ? t.ansi5 : pr.state === "CLOSED" ? t.ansi1 : pr.draft ? (t.ansi8 ?? t.dim) : t.ansi2;
     const icon = pr.state === "MERGED" ? "merged" : pr.state === "CLOSED" ? "closed" : pr.draft ? "draft" : "pr";
     const check = { pass: ["done", t.ansi2], fail: ["cross", t.ansi1], pending: ["idle", t.ansi3] }[pr.checks];
-    return h_flex().h(ROW_H - 2).mx(8).px(10).gap(10).items_start().rounded(8).cursor_pointer().pt(8)
-      .bg(on ? t.selected : t.background).when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+    return h_flex().h(ROW_H - 2).mx(8).px(10).gap(10).items_start().rounded(6).cursor_pointer().pt(8)
+      .bg(on ? t.selected : t.chrome).when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .child(div().pt(2).child(ico(icon, color, 15)))
       .child(v_flex().flex_1().min_w(0).gap(4)
         .child(h_flex().gap(6).items_center()
           .child(div().flex_none().font_family(MONO).text_size(12).text_color(t.muted).child(`#${pr.number}`))
-          .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(pr.title))
-          .when(Boolean(check), (el) => el.child(ico(check[0], check[1], 13)))
-          .child(h_flex().flex_none().gap(4).font_family(MONO).text_size(11.5)
-            .child(div().text_color(t.ansi2).child(`+${pr.add}`)).child(div().text_color(t.ansi1).child(`-${pr.del}`))))
-        .child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.dim)
+          .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(pr.title))
+          .when(Boolean(check), (el) => el.child(ico(check[0], check[1], 13))))
+        .child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.muted)
           .child(avatar(t, pr.author, 14))
-          .child(div().flex_1().min_w(0).truncate().child(`${pr.author}  ${pr.repo}`))
-          .child(div().flex_none().child(ago(pr.updated)))));
+          .child(div().flex_1().min_w(0).truncate().child(`${pr.author} · ${pr.repo}`))
+          .child(h_flex().flex_none().gap(4).font_family(MONO).text_size(11)
+            .child(div().text_color(t.ansi2).child(`+${pr.add}`)).child(div().text_color(t.ansi1).child(`-${pr.del}`)))
+          .child(div().flex_none().text_color(t.dim).child(ago(pr.updated)))));
   }
 
   listView(t) {
     const entries = [];
     for (const g of this.groups()) {
-      entries.push({ key: `h-${g.label}`, h: HEAD_H, el: () => h_flex().h(HEAD_H).px(20).gap(8).items_center().text_size(12).text_color(t.dim)
-        .child(g.label).child(div().text_color(t.dim).child(String(g.count))).child(div().flex_1().h(1).bg(t.border)) });
+      entries.push({ key: `h-${g.label}`, h: HEAD_H, el: () => h_flex().h(HEAD_H).px(20).gap(8).items_center().text_size(12).font_semibold().text_color(t.muted)
+        .child(g.label).child(div().px(6).py(2).rounded(4).bg(t.hover).text_size(11).text_color(t.foreground).child(String(g.count))) });
       for (const pr of g.prs) entries.push({ key: `${g.label}-${pr.key}`, pr, h: ROW_H, el: () => div().h(ROW_H).child(this.prRow(t, pr, this.sel?.key === pr.key)) });
     }
     if (!entries.length) {
@@ -321,44 +321,61 @@ export default class Prs extends View {
     const pr = this.sel, d = this.detail;
     if (!pr) return div().flex_1().flex().items_center().justify_center().text_size(13).text_color(t.dim).child("Pick a pull request");
     const merged = pr.state === "MERGED", closed = pr.state === "CLOSED";
-    const stateColor = merged ? t.ansi5 : closed ? t.ansi1 : pr.draft ? (t.ansi8 ?? t.dim) : t.ansi2;
+    const stateColor = merged ? t.ansi5 : closed ? t.ansi1 : pr.draft ? t.muted : t.ansi2;
     const stateWord = merged ? "Merged" : closed ? "Closed" : pr.draft ? "Draft" : "Open";
-    const counts = (o) => (d?.checks ?? []).filter((c) => c.outcome === o).length;
-    const checkText = !d?.checks?.length ? ["No checks", t.dim] : counts("fail") ? [`${counts("fail")} failing`, t.ansi1]
-      : counts("pending") ? [`${counts("pending")} running`, t.ansi3] : ["All checks passed", t.ansi2];
+    let failed = 0, running = 0, skipped = 0;
+    for (const c of d?.checks ?? []) {
+      if (c.outcome === "fail") failed++;
+      else if (c.outcome === "pending") running++;
+      else if (c.outcome === "skip") skipped++;
+    }
+    const checkText = !d ? ["Loading checks…", t.muted] : d.error ? ["Checks unavailable", t.ansi1]
+      : !d.checks.length ? ["No checks", t.muted] : failed ? [`${failed} failing`, t.ansi1]
+      : running ? [`${running} running`, t.ansi3]
+      : skipped ? ["Checks completed", t.muted] : ["All checks passed", t.ansi2];
     const cmd = `gh pr checkout ${pr.number}`;
     const flat = (el) => el.border_b_1().border_color(t.border);
 
-    const head = v_flex().flex_none().px(20).pt(14).pb(12).gap(8)
+    const branch = (label, value) => v_flex().flex_1().min_w(0).gap(4)
+      .child(div().text_size(11).font_semibold().text_color(t.muted).child(label))
+      .child(div().id(`branch-${label.toLowerCase()}`).min_w(0).truncate().font_family(MONO).text_size(12.5).text_color(t.foreground)
+        .when(Boolean(value), (el) => el.tooltip(value)).child(value ?? (d?.error ? "Unavailable" : "Loading…")));
+    const head = v_flex().flex_none().px(20).pt(16).pb(16).gap(12)
       .child(h_flex().gap(8).items_center()
-        .child(h_flex().id("repo-link").gap(4).items_center().cursor_pointer().text_size(12.5).text_color(t.muted).hover((s) => s.text_color(t.foreground))
-          .on_click((_e, cx) => cx.open_url(pr.url)).child(`${pr.repo} #${pr.number}`).child(ico("external", t.dim, 11)))
-        .child(div().flex_1())
-        .when(Boolean(d?.comments), (el) => el.child(this.chip(t, `💬 ${d.comments}`)))
-        .child(h_flex().h(22).px(8).gap(5).items_center().rounded(6).bg(stateColor + "26").text_size(12).text_color(stateColor)
+        .child(h_flex().id("repo-link").flex_1().min_w(0).gap(4).items_center().cursor_pointer().text_size(12.5).text_color(t.muted).hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => cx.open_url(pr.url)).child(div().min_w(0).truncate().child(`${pr.repo} #${pr.number}`)).child(ico("external", t.dim, 11)))
+        .child(h_flex().h(24).px(8).gap(5).items_center().flex_none().rounded(5).border_1().border_color(t.border).text_size(12).text_color(stateColor)
           .child(ico(merged ? "merged" : closed ? "closed" : pr.draft ? "draft" : "pr", stateColor, 12)).child(stateWord))
-        .when(!merged && !closed, (el) => el.child(this.button(t, "checkout", "Check out", false, (_e, cx) => this.checkout(cx)))))
-      .child(div().text_size(17).font_semibold().text_color(t.foreground).line_height(1.35).child(pr.title))
-      .child(h_flex().gap(8).items_center().text_size(12.5)
-        .child(avatar(t, pr.author, 18)).child(div().text_color(t.foreground).child(pr.author))
-        .child(div().text_color(t.dim).child(`· updated ${ago(pr.updated)}`)).child(div().flex_1())
-        .child(div().id("cmd").font_family(MONO).text_size(12).text_color(t.muted).cursor_pointer().tooltip("Copy")
-          .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { cx.write_to_clipboard(cmd); this.say(`Copied ${cmd}`, cx); }).child(cmd)))
-      .child(h_flex().gap(8).items_center().text_size(12.5)
-        .child(div().font_family(MONO).text_color(t.muted).child(`${d?.base ?? "…"} ← ${d?.head ?? "…"}`)).child(div().flex_1())
-        .child(div().text_color(t.dim).child(`${pr.files} file${pr.files === 1 ? "" : "s"}`))
-        .child(div().font_family(MONO).text_color(t.ansi2).child(`+${pr.add}`)).child(div().font_family(MONO).text_color(t.ansi1).child(`-${pr.del}`)))
+        .when(!merged && !closed, (el) => el.child(this.button(t, "checkout", "Check out", true, (_e, cx) => this.checkout(cx)))))
+      .child(div().text_size(20).font_semibold().text_color(t.foreground).line_height(1.3).child(pr.title))
+      .child(h_flex().gap(8).flex_wrap().items_center().text_size(12.5)
+        .child(avatar(t, pr.author, 18)).child(div().min_w(0).truncate().text_color(t.foreground).child(pr.author))
+        .child(div().min_w(0).truncate().text_color(t.muted).child(`updated ${ago(pr.updated)}`))
+        .child(h_flex().id("cmd").h(28).px(8).gap(6).items_center().flex_none().rounded(5).border_1().border_color(t.border)
+          .font_family(MONO).text_size(12).text_color(t.muted).cursor_pointer().tooltip("Copy checkout command")
+          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx.write_to_clipboard(cmd); this.say(`Copied ${cmd}`, cx); })
+          .child(cmd).child(div().font_family(MONO).text_color(t.foreground).child("Copy"))))
+      .child(h_flex().min_w(0).p(12).gap(12).items_center().rounded(6).border_1().border_color(t.border).bg(t.chrome)
+        .child(branch("Base", d?.base))
+        .child(div().flex_none().text_size(16).text_color(t.foreground).child("←"))
+        .child(branch("Head", d?.head)))
+      .child(h_flex().gap(10).items_center().text_size(12).text_color(t.muted)
+        .child(div().child(`${pr.files} file${pr.files === 1 ? "" : "s"}`))
+        .child(div().font_family(MONO).text_color(t.ansi2).child(`+${pr.add}`))
+        .child(div().font_family(MONO).text_color(t.ansi1).child(`-${pr.del}`))
+        .when(Boolean(d?.comments), (el) => el.child(div().child(`${d.comments} comment${d.comments === 1 ? "" : "s"}`))))
       .when(Boolean(this.note), (el) => el.child(div().text_size(12).text_color(this.noteErr ? t.ansi1 : t.muted).child(this.note)));
 
-    const tabs = flat(h_flex().flex_none().px(20).py(8).gap(2).items_center())
-      .child(h_flex().p(2).gap(2).rounded(8).bg(t.chrome)
-        .children([["summary", "Summary"], ["timeline", "Timeline"], ["code", "Code"]].map(([id, label]) =>
-          div().id(`tab-${id}`).h(26).px(12).flex().items_center().rounded(6).text_size(13).cursor_pointer()
-            .bg(this.tab === id ? t.selected : t.chrome).text_color(this.tab === id ? t.foreground : t.muted)
-            .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.setTab(id, cx)).child(label))))
+    const tabs = flat(h_flex().flex_none().px(20).gap(4).flex_wrap().items_center())
+      .children([["summary", "Summary"], ["timeline", "Timeline"], ["code", "Code"]].map(([id, label]) =>
+        div().id(`tab-${id}`).h(38).px(12).flex().items_center().border_b_2()
+          .border_color(this.tab === id ? (t.accent ?? t.ansi4) : t.background)
+          .text_size(13).font_semibold().cursor_pointer()
+          .text_color(this.tab === id ? t.foreground : t.muted)
+          .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.setTab(id, cx)).child(label)))
       .child(div().flex_1())
-      .child(h_flex().gap(6).items_center().text_size(12.5).text_color(checkText[1])
-        .when(Boolean(d?.checks?.length), (el) => el.child(ico(counts("fail") ? "cross" : counts("pending") ? "idle" : "done", checkText[1], 13))).child(checkText[0]));
+      .child(h_flex().gap(6).items_center().text_size(12).text_color(checkText[1])
+        .when(Boolean(d?.checks?.length), (el) => el.child(ico(failed ? "cross" : running || skipped ? "idle" : "done", checkText[1], 13))).child(checkText[0]));
 
     const body = !d ? div().p(20).text_size(12.5).text_color(t.dim).child("Loading…")
       : d.error ? div().p(20).text_size(12.5).text_color(t.ansi1).child(d.error)
@@ -367,31 +384,34 @@ export default class Prs extends View {
   }
 
   summaryView(t, d) {
-    const field = (label, kids) => h_flex().gap(12).items_center().min_h(26)
-      .child(div().flex_none().w(84).text_size(12.5).text_color(t.muted).child(label))
-      .child(h_flex().flex_1().gap(6).flex_wrap().items_center().children(kids.length ? kids : [div().text_size(12.5).text_color(t.dim).child("None")]));
+    const field = (label, kids) => v_flex().gap(8)
+      .child(div().text_size(12).font_semibold().text_color(t.muted).child(label))
+      .child(h_flex().gap(6).flex_wrap().items_center().children(kids.length ? kids : [div().text_size(12.5).text_color(t.dim).child("None")]));
     const word = { APPROVED: "approved", CHANGES_REQUESTED: "changes requested", COMMENTED: "commented", PENDING: "requested" };
     const dot = { APPROVED: t.ansi2, CHANGES_REQUESTED: t.ansi1 };
-    return v_flex().id("summary").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(14).gap(10)
+    return v_flex().id("summary").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(20).gap(20)
       .child(field("Reviewers", d.reviewers.map((r) => this.chip(t, `${r.name} · ${word[r.state] ?? r.state.toLowerCase()}`, dot[r.state]))))
       .child(field("Labels", d.labels.map((l) => h_flex().h(22).px(8).gap(6).items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted)
         .child(div().size(7).rounded_full().bg(`#${l.color}`)).child(l.name))))
-      .child(div().mt(6).text_size(12.5).text_color(t.muted).child("Description"))
-      .child(d.body.trim()
-        ? TextView.markdown(`md-${this.sel.key}`, d.body).selectable(true).text_size(13.5).text_color(t.foreground).on_link_click((url, cx) => cx.open_url(url))
-        : div().text_size(12.5).text_color(t.dim).child("No description provided."))
-      .child(div().mt(10).text_size(12.5).text_color(t.muted).child(`Checks ${d.checks.length || ""}`))
-      .children(d.checks.map((c, i) => {
-        const [icon, color] = { pass: ["done", t.ansi2], fail: ["cross", t.ansi1], pending: ["idle", t.ansi3], skip: ["idle", t.dim] }[c.outcome];
-        return h_flex().id(`check-${i}`).h(24).gap(8).items_center().text_size(12.5).text_color(t.foreground).when(Boolean(c.url), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => cx.open_url(c.url)))
-          .child(ico(icon, color, 13)).child(div().min_w(0).truncate().child(c.name));
-      }));
+      .child(v_flex().gap(8)
+        .child(div().text_size(12).font_semibold().text_color(t.muted).child("Description"))
+        .child(d.body.trim()
+          ? TextView.markdown(`md-${this.sel.key}`, d.body).selectable(true).text_size(13.5).text_color(t.foreground).on_link_click((url, cx) => cx.open_url(url))
+          : div().text_size(12.5).text_color(t.dim).child("No description provided.")))
+      .child(v_flex().gap(8)
+        .child(div().text_size(12).font_semibold().text_color(t.muted).child(`Checks${d.checks.length ? ` · ${d.checks.length}` : ""}`))
+        .when(!d.checks.length, (el) => el.child(div().text_size(12.5).text_color(t.dim).child("No checks reported.")))
+        .children(d.checks.map((c, i) => {
+          const [icon, color] = { pass: ["done", t.ansi2], fail: ["cross", t.ansi1], pending: ["idle", t.ansi3], skip: ["idle", t.dim] }[c.outcome];
+          return h_flex().id(`check-${i}`).h(28).gap(8).items_center().text_size(12.5).text_color(t.foreground).when(Boolean(c.url), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => cx.open_url(c.url)))
+            .child(ico(icon, color, 13)).child(div().min_w(0).truncate().child(c.name));
+        })));
   }
 
   timelineView(t, d) {
     const said = { COMMENTED: "reviewed", APPROVED: "approved", CHANGES_REQUESTED: "requested changes", DISMISSED: "had a review dismissed" };
     if (!d.timeline.length) return div().p(20).text_size(12.5).text_color(t.dim).child("Nothing yet.");
-    return v_flex().id("timeline").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(14).gap(14)
+    return v_flex().id("timeline").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(20).gap(20)
       .children(d.timeline.map((e, i) => {
         const what = e.kind === "comment" ? "commented" : e.kind === "review" ? said[e.state] ?? "reviewed" : e.kind === "commit" ? `committed: ${e.text}` : "merged this pull request";
         return h_flex().gap(10).items_start()
@@ -409,9 +429,10 @@ export default class Prs extends View {
     if (!x || x.loading) return div().p(20).text_size(12.5).text_color(t.dim).child("Loading the diff…");
     if (x.error) return div().p(20).text_size(12.5).text_color(t.ansi1).child(x.error);
     const rows = x.rows;
+    if (!rows.length) return div().p(20).text_size(12.5).text_color(t.dim).child("No diff to show.");
     const tone = { add: [t.ansi2 + "1f", t.ansi2], del: [t.ansi1 + "1f", t.ansi1], ctx: [null, t.muted], hunk: [null, t.dim] };
     const el = (r) => {
-      if (r.t === "file") return h_flex().h(FILE_H).px(20).items_center().font_family(MONO).text_size(12.5).text_color(t.foreground).bg(t.chrome).child(div().truncate().child(r.path));
+      if (r.t === "file") return h_flex().h(FILE_H).px(20).items_center().border_b_1().border_color(t.border).font_family(MONO).text_size(12.5).text_color(t.foreground).bg(t.chrome).child(div().min_w(0).truncate().child(r.path));
       const [bg, fg] = tone[r.t];
       return h_flex().h(DIFF_H).px(20).items_center().font_family(MONO).text_size(12).text_color(fg).when(Boolean(bg), (e) => e.bg(bg))
         .child(div().truncate().child(r.text.replace(/\t/g, "    ")));
@@ -429,8 +450,8 @@ export default class Prs extends View {
     if (on && !this.wasShown && Date.now() - this.loadedAt > 30000) this.load(cx);
     this.wasShown = on;
     return h_flex().id("onyx-prs").size_full().min_w(0).rounded(8).overflow_hidden().bg(t.background).text_size(13)
-      .child(v_flex().w(430).flex_none().h_full().border_r_1().border_color(t.border)
-        .child(div().h(44).flex_none().px(20).flex().items_center().text_size(13).font_semibold().text_color(t.foreground).child("Pull requests"))
+      .child(v_flex().w("36%").min_w(260).max_w(430).flex_shrink(1).h_full().border_r_1().border_color(t.border).bg(t.chrome)
+        .child(div().h(48).flex_none().px(20).flex().items_center().text_size(14).font_semibold().text_color(t.foreground).child("Pull requests"))
         .child(h_flex().flex_none().mx(12).mb(8).h(34).px(10).gap(8).items_center().rounded(8).border_1().border_color(t.border).bg(t.input ?? t.background)
           .child(ico("search", t.dim, 14)).child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground)))
         .child(this.toolbar(t))
