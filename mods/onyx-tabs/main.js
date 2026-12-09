@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, agents, terminals, focused, run, openOverlay, theme, window, layout, settings, nextCommand } from "herdr";
+import { spaces, panes, agents, terminals, focused, run, openOverlay, theme, window, layout, settings, nextCommand, shared } from "herdr";
 import { namer } from "./name.js";
 
 // With the focus list showing (t3-focus), an agent settled there isn't news: its done is left out.
@@ -146,12 +146,17 @@ export default class Tabs extends View {
       : 8;
     const panel = find(root, "panel"), body = find(root, "panel-body");
     // Toolbar: icon-only buttons, names in tooltips; groups split by a hairline.
-    const tool = (id, label, icon, on, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)
+    const tool = (id, label, icon, on, action, badge) => div().id(id).relative().size(26).flex_none().flex().items_center().justify_center().rounded(6)
       .bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.dim)
       .hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
-      .role("button").accessibility_label(label).tooltip(label).on_click(action)
-      .child(svg(icon).size(15));
+      .role("button").accessibility_label(badge ? `${label}, ${badge} need review` : label)
+      .tooltip(badge ? `${label} · ${badge} need review` : label).on_click(action)
+      .child(svg(icon).size(15))
+      .when(Boolean(badge), el => el.child(div().absolute().top(-3).right(-3).min_w(14).h(14).px(3).rounded(7)
+        .bg(t.blocked + "26").border_1().border_color(t.blocked).flex().items_center().justify_center()
+        .text_size(9).font_bold().text_color(t.blocked).child(String(badge > 9 ? "9+" : badge))));
     const sep = () => div().w(1).h(14).mx(4).flex_none().bg(t.border);
+    const reviewBadge = Number(shared("onyx-prs.badge")?.review) || 0;
     const panelButton = (id, label, icon) => {
       const on = !panel.hidden && body?.active === id;
       return tool(`panel-${id}`, label, icon, on, () => {
@@ -176,7 +181,7 @@ export default class Tabs extends View {
           // The page in the work area (onyx-prs), or herdr-github's popup if the layout predates it.
           if (!find(root, "prs")) return run("mod.open", { name: "gh-prs" });
           run("layout.select", { stack: "view", child: prsView() ? "main" : "prs" });
-        }))
+        }, reviewBadge > 0 ? reviewBadge : 0))
         .child(panelButton("issues", "Issues", "data/issues/icons/issue.svg")))
       .child(sep())
       // Insights opens as a tab: one per space, focused if already open.

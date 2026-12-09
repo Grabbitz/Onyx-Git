@@ -25,10 +25,10 @@ Left to right, top to bottom:
 ## Built from
 
 - `layouts/onyx-git.json`: herdr-t3's tree with `onyx-tabs`, `onyx-spaces`, the `panel` column and a `status` row of `onyx-status` (weight 1, min 120) + `onyx-quota` (600px). Root theme `{light: "paper", dark: "onyx-git"}`, preview `layouts/onyx-git.png`.
-- `themes/onyx-git.json`: background `#141519`, canvas `#0f1013`, chrome `#0c0d10`, accent `#8b95ab`, working `#7aa2f7`, blocked `#f07178`, done `#8bd49c`.
+- `themes/onyx-git.json`: background `#141519`, canvas `#0f1013`, chrome `#0c0d10`, accent `#8b95ab`, working `#7aa2f7`, blocked `#f2a33c` (amber attention; red stays on ansi1 for failures), done `#8bd49c`.
 - `mods/onyx-tabs`, `mods/onyx-spaces`: herdr-t3's t3-tabs and t3-spaces with the changes above. `mods/t3-*`: herdr-t3, unchanged.
 - `mods/onyx-status`: `exec`, `spaces`, `agents`, `focused`, `run`, `theme`, `home`; a 5 s git timer and a 1 s redraw only while a tab has `working_since`.
-- `mods/onyx-prs`: a block `prs` in the `view` stack: a flexible list (36%, 260–430px; search, Sort / Filters / scope, Authored and Review requested via one `gh api graphql`) and a detail pane (header, Summary / Timeline / Code from `gh pr view` / `gh pr diff`). Pure parsers are tested in `tests/onyx-prs.test.mjs`. Icons from `mods/gh-prs/icons`.
+- `mods/onyx-prs`: a block `prs` in the `view` stack: a flexible list (36%, 260–430px; search, Sort / Filters / scope, Review / Assigned / Authored via one `gh api graphql`) and a detail pane (header actions, Summary / Timeline / Code from `gh pr view` / `gh pr diff` / `gh pr review`). Publishes `shared("onyx-prs.badge")` for the toolbar amber count. Polls every 30s while open and every 2 min for the badge; refreshes when the window becomes active (no webhook server). Pure parsers are tested in `tests/onyx-prs.test.mjs`. Icons from `mods/gh-prs/icons`.
 - `mods/onyx-quota`: one view, `props().view` = none (strip) / `"overview"` / `"picker"`; shared keys `onyx-quota.data`, `onyx-quota.on`, `onyx-quota.mode`. Only the strip polls. Icons from Herdr's `icons/`.
 - Fetched by `install.sh`: `issues`, `git-changes`, `insights`, `herdr-github`'s app mod installed as `gh-prs` (asset and back-link paths renamed).
 

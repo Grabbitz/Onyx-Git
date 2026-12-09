@@ -9,13 +9,15 @@ A git-first layout for the [Herdr](https://herdr.dev) desktop app: your coding a
 - **Spaces with their branch.** Every space shows its branch with a branch icon, `main` included, plus ahead/behind.
 - **One quiet toolbar.** Icon-only buttons, names on hover, in three groups: tabs (agent view, new) │ Files, Changes, Pull requests, Issues │ Insights.
 - **Side panel.** Files, a Zed-style git panel (stage, commit, stash, push, commit graph) and the repo's GitHub issues. Hidden until you open one.
-- **Pull requests page, T3-style.** The toolbar's PR button swaps the work area for your pull requests: Authored and Review requested, searchable (`label:bug` works), with Sort, Filters (state, hide drafts) and a scope switch (all repos / the focused folder's repo). Pick one for its Summary (reviewers, labels, description, checks), Timeline (comments, reviews, commits) or Code (the diff). **Check out** runs `gh pr checkout` in the focused folder; the `gh pr checkout 41` line copies on click. Click a tab, or the button again, to go back. It shows the pull requests of the account `gh` is signed in as (`gh auth switch` to change it).
-- **Bottom-left: where you are and what's running.** The focused pane's folder, branch, ↑ahead ↓behind and changed files; then `2 working 12:04` (with the longest-running agent's clock), `1 needs you`, `done` and `idle`. Click it to jump to the agent that needs you.
-- **Bottom-right: quota, Orca-style.** One slim bar and percentage per provider — Claude, Codex, Cursor, Copilot, Antigravity, Grok, Kimi, OpenCode, Z.AI and more. Hover for every window and its reset; click for an overview sorted tightest first; the slider button picks providers and switches between **% used** and **% left**. Amber from 80 % used, red from 95 %.
+- **Pull requests page, T3-style.** The toolbar's PR button swaps the work area for your pull requests and shows an **amber badge** when reviews are waiting. Lists are **Review requested → Assigned → Authored** (deduped), with failing checks floated up. Searchable (`label:bug` works), with Sort, Filters (state, hide drafts) and a scope switch (all repos / the focused folder's repo). The header shows the active `gh` login (click to copy `gh auth switch -u …`). Pick one for Summary / Timeline / Code (file list + jump; link out to GitHub). Actions: **Check out** (solid primary; switches to a matching space when needed), Open on GitHub, Copy URL, Approve / Comment / Request changes, and **Ask agent** (starts a review tab or copies the prompt). Selected rows use raised + hairline; empty/loading states teach instead of saying nothing. Click a tab, or the button again, to go back. Uses the account `gh` is signed in as.
+- **Bottom-left: where you are and what's running.** The focused pane's folder, branch, ↑ahead ↓behind and changed files; then `2 working 12:04` (with the longest-running agent's clock), `1 needs you` in amber, `done` and `idle`. Click it to jump to the agent that needs you.
+- **Bottom-right: quota, Orca-style.** One slim bar and percentage per provider — Claude, Codex, Cursor, Copilot, Antigravity, Grok, Kimi, OpenCode, Z.AI and more. Hover for every window and its reset; click for an overview sorted tightest first; the slider button picks providers and switches between **% used** and **% left**. Amber from 80 % used, stronger attention colour from 95 %. Failed checks and real errors stay red.
 - **Tabs with timers.** A tab whose agent is working shows how long it has been at it.
-- **Onyx theme.** A deep blue-black dark theme (light mode falls back to Herdr's Paper).
+- **Onyx theme.** A deep blue-black dark theme aligned with Herdr's quiet chrome: amber for attention / needs-you, green for ok, red only for failure (light mode falls back to Herdr's Paper).
 
 ![The Pull requests page](preview-prs.png)
+
+A clickable HTML mock of the polish lives at [`preview/prs-polish.html`](preview/prs-polish.html).
 
 ## Install
 
