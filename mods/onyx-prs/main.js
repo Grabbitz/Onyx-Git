@@ -118,6 +118,25 @@ export function ago(ms, now = Date.now()) {
   return d < 30 ? `${d}d ago` : new Date(ms).toLocaleDateString();
 }
 
+// Fetched buckets. Search text and hidden drafts filter the list only.
+export function findListed(data, key) {
+  if (!data || key == null || key === "") return null;
+  for (const bucket of [data.review, data.assigned, data.authored]) {
+    const pr = bucket?.prs?.find((p) => p.key === key);
+    if (pr) return pr;
+  }
+  return null;
+}
+
+// keep refreshes the open row. leave is a quiet reload that must not touch the pane.
+// pick and clear run only when an explicit reload's open PR is gone from the buckets.
+export function openAfterLoad(quiet, selectedKey, data, firstKey) {
+  if (findListed(data, selectedKey)) return { op: "keep", key: selectedKey };
+  if (quiet) return { op: "leave" };
+  if (firstKey) return { op: "pick", key: firstKey };
+  return { op: "clear" };
+}
+
 // ── the view ───────────────────────────────────────────────────────────────────────────────────
 
 const ICONS = "mods/gh-prs/icons"; // herdr-github's, installed as gh-prs by install.sh
@@ -183,11 +202,7 @@ export default class Prs extends View {
   }
 
   findPr(key) {
-    for (const g of this.groups()) {
-      const pr = g.prs.find((p) => p.key === key);
-      if (pr) return pr;
-    }
-    return null;
+    return findListed(this.data, key);
   }
 
   readListCache() {
@@ -297,15 +312,12 @@ export default class Prs extends View {
         this.data = parseList(r.stdout);
         this.loadedAt = Date.now();
         this.publishBadge();
+        const first = this.groups()[0]?.prs[0] ?? null;
+        const choice = openAfterLoad(Boolean(opts.quiet), this.sel?.key ?? null, this.data, first?.key ?? null);
+        if (choice.op === "keep") this.sel = this.findPr(choice.key);
+        else if (choice.op === "pick" && first) this.pick(first, cx);
+        else if (choice.op === "clear") { this.sel = null; this.detail = null; }
         this.writeListCache();
-        const stillThere = this.sel && this.findPr(this.sel.key);
-        if (!stillThere) {
-          const first = this.groups()[0]?.prs[0];
-          if (first) this.pick(first, cx);
-          else { this.sel = null; this.detail = null; }
-        } else if (!this.detail || this.detail.error) {
-          this.pick(stillThere, cx); // restore selection after cache hydrate without detail
-        }
       } catch (e) {
         if (!opts.quiet || !this.data) this.err = `${e?.message ?? e}${/auth|login|token/i.test(String(e?.message)) ? " — run `gh auth login`" : ""}`;
       }
