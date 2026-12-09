@@ -8,15 +8,17 @@ import { exec, spaces, panes, focused, layout, theme, shared, setShared, run, ag
 
 const FIELDS = "number title url state isDraft merged additions deletions changedFiles createdAt updatedAt author{login} " +
   "repository{nameWithOwner} labels(first:8){nodes{name color}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
-const LIST_QUERY = `query($a:String!,$r:String!,$m:String!){a:search(query:$a,type:ISSUE,first:60){issueCount nodes{...on PullRequest{${FIELDS}}}}` +
-  ` r:search(query:$r,type:ISSUE,first:60){issueCount nodes{...on PullRequest{${FIELDS}}}}` +
-  ` m:search(query:$m,type:ISSUE,first:60){issueCount nodes{...on PullRequest{${FIELDS}}}}}`;
+const LIST_QUERY = `query($a:String!,$r:String!,$m:String!){a:search(query:$a,type:ISSUE,first:35){issueCount nodes{...on PullRequest{${FIELDS}}}}` +
+  ` r:search(query:$r,type:ISSUE,first:35){issueCount nodes{...on PullRequest{${FIELDS}}}}` +
+  ` m:search(query:$m,type:ISSUE,first:35){issueCount nodes{...on PullRequest{${FIELDS}}}}}`;
 const VIEW_FIELDS = "number,title,body,state,isDraft,author,headRefName,baseRefName,additions,deletions,changedFiles,files," +
   "reviewRequests,latestReviews,labels,comments,reviews,commits,statusCheckRollup,updatedAt,mergedAt,url";
 const STATES = { open: "is:open", merged: "is:merged", closed: "is:closed", any: "" };
 const SORTS = [["updated", "Recently updated"], ["created", "Newest"], ["size", "Largest change"]];
 const MAX_DIFF_ROWS = 5000;
 const BADGE = "onyx-prs.badge"; // { review, login, at } — toolbar reads this
+const LIST_CACHE = "onyx-prs.list"; // stale-while-revalidate: paint last list, refresh in background
+const DETAIL_CACHE_MAX = 8;
 
 // ── pure helpers (tests/onyx-prs.test.mjs runs these) ──────────────────────────────────────────
 
@@ -149,16 +151,78 @@ export default class Prs extends View {
     this.compose = null; // null | "comment" | "changes"
     this.codeFile = null; // selected path in Code tab
     this.repoCache = {}; // cwd -> nameWithOwner
+    this.detailCache = {}; // pr.key -> detail (session only; avoids re-waiting on re-pick)
+    this.queuedLoad = null; // coalesce refreshes while a fetch is in flight
     this.scroll = VirtualListScrollHandle.new(); this.dscroll = VirtualListScrollHandle.new();
     this.loadedAt = 0; this.wasShown = false; this.wasActive = false;
+    this.pendingLoad = null; // set during render; flushed on a timer (notify is illegal in render)
     this.input = InputState.new({ placeholder: "Search pull requests, or label:bug" });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); cx.notify(); });
     this.composeInput = InputState.new({ placeholder: "Write a short review note…" });
-    this.load(cx);
+    const cached = this.readListCache();
+    if (cached) {
+      this.data = cached.data;
+      this.loadedAt = cached.at;
+      this.publishBadge();
+      const pr = cached.sel ? this.findPr(cached.sel) : null;
+      this.load(cx, { quiet: true }); // paint cache now; refresh behind the spinner
+      if (pr) this.pick(pr, cx); // detail in parallel with list refresh
+    } else {
+      this.load(cx);
+    }
     this.refreshLogin(cx);
     // Faster while the page is open; always refresh the toolbar badge. True push needs gh event listen (preview).
-    cx.timer.every(30000, (cx) => { if (this.shown()) this.load(cx); });
-    cx.timer.every(120000, (cx) => { if (!this.shown()) this.load(cx, { quiet: true }); });
+    cx.timer.every(45000, (cx) => { if (this.shown()) this.load(cx, { quiet: true }); });
+    cx.timer.every(180000, (cx) => { if (!this.shown()) this.load(cx, { quiet: true }); });
+    cx.timer.every(250, (cx) => {
+      if (!this.pendingLoad) return;
+      const opts = this.pendingLoad;
+      this.pendingLoad = null;
+      this.load(cx, opts);
+    });
+  }
+
+  findPr(key) {
+    for (const g of this.groups()) {
+      const pr = g.prs.find((p) => p.key === key);
+      if (pr) return pr;
+    }
+    return null;
+  }
+
+  readListCache() {
+    try {
+      const c = JSON.parse(localStorage.getItem(LIST_CACHE) || "null");
+      if (!c?.data || !c?.at) return null;
+      if (c.state !== this.state || c.scope !== this.scope || Boolean(c.hideDrafts) !== this.hideDrafts) return null;
+      if (c.login && this.login && c.login !== this.login) return null;
+      if (Date.now() - c.at > 6 * 3600e3) return null; // older than 6h: treat as cold
+      return c;
+    } catch {
+      return null;
+    }
+  }
+
+  writeListCache() {
+    try {
+      localStorage.setItem(LIST_CACHE, JSON.stringify({
+        at: this.loadedAt || Date.now(),
+        state: this.state,
+        scope: this.scope,
+        hideDrafts: this.hideDrafts,
+        login: this.login || "",
+        sel: this.sel?.key ?? null,
+        data: this.data,
+      }));
+    } catch { /* quota / private mode */ }
+  }
+
+  rememberDetail(key, detail) {
+    if (!key || !detail || detail.error) return;
+    this.detailCache[key] = detail;
+    const keys = Object.keys(this.detailCache);
+    if (keys.length <= DETAIL_CACHE_MAX) return;
+    for (const k of keys.slice(0, keys.length - DETAIL_CACHE_MAX)) delete this.detailCache[k];
   }
 
   shown() { return findNode(layout(), "view")?.active === "prs"; }
@@ -216,9 +280,10 @@ export default class Prs extends View {
   }
 
   load(cx, opts = {}) {
-    if (this.loading) return;
+    if (this.loading) { this.queuedLoad = opts; return; }
     this.loading = true;
-    if (!opts.quiet) this.err = "";
+    // Keep the last list on screen while refreshing; only a cold start shows skeletons.
+    if (!opts.quiet && !this.data) this.err = "";
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -232,14 +297,23 @@ export default class Prs extends View {
         this.data = parseList(r.stdout);
         this.loadedAt = Date.now();
         this.publishBadge();
-        if (!opts.quiet) {
+        this.writeListCache();
+        const stillThere = this.sel && this.findPr(this.sel.key);
+        if (!stillThere) {
           const first = this.groups()[0]?.prs[0];
-          if (first && !(this.sel && this.groups().some((g) => g.prs.some((p) => p.key === this.sel.key)))) this.pick(first, cx);
+          if (first) this.pick(first, cx);
+          else { this.sel = null; this.detail = null; }
+        } else if (!this.detail || this.detail.error) {
+          this.pick(stillThere, cx); // restore selection after cache hydrate without detail
         }
       } catch (e) {
-        if (!opts.quiet) this.err = `${e?.message ?? e}${/auth|login|token/i.test(String(e?.message)) ? " — run `gh auth login`" : ""}`;
+        if (!opts.quiet || !this.data) this.err = `${e?.message ?? e}${/auth|login|token/i.test(String(e?.message)) ? " — run `gh auth login`" : ""}`;
       }
-      this.loading = false; cx.notify();
+      this.loading = false;
+      const next = this.queuedLoad;
+      this.queuedLoad = null;
+      cx.notify();
+      if (next) this.load(cx, next);
     });
   }
 
@@ -262,13 +336,17 @@ export default class Prs extends View {
   }
 
   pick(pr, cx) {
-    this.sel = pr; this.tab = "summary"; this.detail = null; this.diff = null; this.compose = null;
+    this.sel = pr; this.tab = "summary"; this.diff = null; this.compose = null;
     this.codeFile = null; this.dscroll = VirtualListScrollHandle.new();
+    const cached = this.detailCache[pr.key];
+    this.detail = cached || null; // show last detail instantly when re-opening the same PR
+    this.writeListCache();
     cx.notify();
     cx.spawn(async (cx) => {
       const r = await exec("gh", ["pr", "view", String(pr.number), "-R", pr.repo, "--json", VIEW_FIELDS]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
       if (this.sel?.key !== pr.key) return;
       this.detail = r.code !== 0 ? { error: r.stderr.trim().split("\n").pop() || `gh exit ${r.code}` } : parseDetail(r.stdout);
+      if (r.code === 0) this.rememberDetail(pr.key, this.detail);
       cx.notify();
     });
   }
@@ -372,7 +450,8 @@ export default class Prs extends View {
   button(t, id, label, on, action, extra) {
     return h_flex().id(id).h(28).px(10).gap(6).items_center().flex_none().rounded(7).border_1().border_color(t.border)
       .text_size(12.5).text_color(on ? t.foreground : t.muted).bg(on ? t.selected : t.background).cursor_pointer()
-      .hover((s) => s.bg(t.hover)).on_click(action).child(label).when(Boolean(extra), (el) => el.child(extra));
+      .hover((s) => s.bg(t.hover)).on_click(action).child(label)
+      .when(extra != null, (el) => el.child(extra));
   }
 
   primaryButton(t, id, label, action) {
@@ -393,7 +472,7 @@ export default class Prs extends View {
     return h_flex().flex_none().px(12).pb(8).gap(6).items_center()
       .child(this.button(t, "sort", "↕ Sort", this.menu === "sort", toggle("sort")))
       .child(this.button(t, "filters", "Filters", this.menu === "filters", toggle("filters"),
-        n > 0 ? div().px(5).rounded(4).bg(t.hover).text_size(11).text_color(t.muted).child(String(n)) : null))
+        n > 0 ? div().px(5).rounded(4).bg(t.hover).text_size(11).text_color(t.muted).child(String(n)) : undefined))
       .child(this.button(t, "scope", this.scope === "repo" ? "This repo" : "All", this.menu === "scope", toggle("scope")))
       .child(div().flex_1())
       .child(div().id("refresh").size(28).flex_none().flex().items_center().justify_center().rounded(7).border_1().border_color(t.border)
@@ -484,7 +563,6 @@ export default class Prs extends View {
   }
 
   composeBar(t) {
-    if (!this.compose) return null;
     const label = this.compose === "changes" ? "Request changes" : "Comment";
     return v_flex().flex_none().px(20).py(12).gap(8).border_t_1().border_color(t.border).bg(t.chrome)
       .child(div().text_size(12).font_semibold().text_color(t.muted).child(label))
@@ -575,7 +653,8 @@ export default class Prs extends View {
     const body = !d ? v_flex().p(20).gap(12).child(skeleton(t, 180)).child(skeleton(t, 260)).child(skeleton(t, 120))
       : d.error ? div().p(20).text_size(12.5).text_color(t.ansi1).child(d.error)
       : this.tab === "timeline" ? this.timelineView(t, d) : this.tab === "code" ? this.codeView(t, d) : this.summaryView(t, d);
-    return v_flex().flex_1().min_w(0).h_full().child(head).child(tabs).child(body).child(this.composeBar(t));
+    return v_flex().flex_1().min_w(0).h_full().child(head).child(tabs).child(body)
+      .when(Boolean(this.compose), (el) => el.child(this.composeBar(t)));
   }
 
   summaryView(t, d) {
@@ -666,14 +745,16 @@ export default class Prs extends View {
         .child(Scrollbar.vertical("prs-diff").absolute().inset_0()));
   }
 
-  render(cx) {
+  render(_cx) {
     const t = theme();
+    // Never call load()/cx.notify() here — Herdr rejects notify during render.
+    // Queue a refresh; the 250 ms timer in init() runs it.
     const on = this.shown();
-    if (on && !this.wasShown && Date.now() - this.loadedAt > 15000) this.load(cx);
+    // Re-entering the page: refresh quietly when we already have rows to show.
+    if (on && !this.wasShown && Date.now() - this.loadedAt > 12000) this.pendingLoad = { quiet: Boolean(this.data) };
     this.wasShown = on;
-    // Window came to front: refresh quietly so the badge stays honest without a webhook.
     const active = window()?.active !== false;
-    if (active && !this.wasActive && Date.now() - this.loadedAt > 20000) this.load(cx, { quiet: !on });
+    if (active && !this.wasActive && Date.now() - this.loadedAt > 20000) this.pendingLoad = { quiet: true };
     this.wasActive = active;
     const login = this.login || shared(BADGE)?.login || "";
     return h_flex().id("onyx-prs").size_full().min_w(0).rounded(8).overflow_hidden().bg(t.background).text_size(13)
