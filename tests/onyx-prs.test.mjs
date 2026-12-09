@@ -3,8 +3,8 @@ import fs from "fs";
 import assert from "assert";
 const src = fs.readFileSync(new URL("../mods/onyx-prs/main.js", import.meta.url), "utf8");
 const a = src.indexOf("const MAX_DIFF_ROWS"), b = src.indexOf("// ── the view");
-const { parseList, parseDetail, parseDiff, matches, sortPRs, ago, filePaths, rollup } = new Function(
-  src.slice(a, b).replace(/export /g, "") + "return { parseList, parseDetail, parseDiff, matches, sortPRs, ago, filePaths, rollup };")();
+const { parseList, parseDetail, parseDiff, matches, sortPRs, ago, filePaths, rollup, findListed, openAfterLoad } = new Function(
+  src.slice(a, b).replace(/export /g, "") + "return { parseList, parseDetail, parseDiff, matches, sortPRs, ago, filePaths, rollup, findListed, openAfterLoad };")();
 
 const node = (n, o = {}) => ({ number: n, title: `t${n}`, url: "u", state: "OPEN", isDraft: false, merged: false, additions: n, deletions: 1,
   changedFiles: 2, createdAt: `2026-01-0${n}T00:00:00Z`, updatedAt: `2026-02-0${n}T00:00:00Z`, author: { login: "me" },
@@ -64,4 +64,20 @@ assert.deepStrictEqual(filePaths(rows), ["x.js"]);
 assert.equal(parseDiff("diff --git a/a b/a\n@@ -1 +1 @@\n" + "+x\n".repeat(6000)).length, 5001);
 
 assert.equal(ago(Date.now() - 22 * 3600e3), "22h ago");
+
+// A search or hidden draft filters groups(), but the open PR is still in the buckets.
+const buckets = {
+  review: { prs: [{ key: "o/r#9", draft: false }] },
+  assigned: { prs: [] },
+  authored: { prs: [{ key: "o/r#1", draft: true }, { key: "o/r#2", draft: false }] },
+};
+assert.equal(findListed(buckets, "o/r#1").draft, true);
+assert.equal(findListed(buckets, "missing"), null);
+assert.deepStrictEqual(openAfterLoad(true, "o/r#1", buckets, "o/r#9"), { op: "keep", key: "o/r#1" });
+assert.deepStrictEqual(openAfterLoad(true, "gone", buckets, "o/r#9"), { op: "leave" });
+assert.deepStrictEqual(openAfterLoad(true, null, buckets, "o/r#9"), { op: "leave" });
+assert.deepStrictEqual(openAfterLoad(false, "o/r#1", buckets, "o/r#9"), { op: "keep", key: "o/r#1" });
+assert.deepStrictEqual(openAfterLoad(false, "gone", buckets, "o/r#9"), { op: "pick", key: "o/r#9" });
+assert.deepStrictEqual(openAfterLoad(false, "gone", buckets, null), { op: "clear" });
+assert.deepStrictEqual(openAfterLoad(false, null, buckets, "o/r#9"), { op: "pick", key: "o/r#9" });
 console.log("onyx-prs: all checks passed");
