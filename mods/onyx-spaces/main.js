@@ -1,18 +1,16 @@
 // Workspace spaces: stable colored avatars, worktrees under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
-// switch, right-click for its menu, drag to reorder.
+// switch, right-click for its menu, drag to reorder. The heading's branch button makes a new worktree
+// space for the shown repo; the menu adds Clean up worktrees… (props().view: "menu" / "cleanup").
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, agents, machines, panes, layout, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window } from "herdr";
+import { spaces, agents, machines, panes, layout, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, props } from "herdr";
+import { place } from "./worktrees.js";
+import { SpaceMenu, openWorktree } from "./menu.js";
+import { Cleanup } from "./cleanup.js";
 
-// Where a space is now: its first terminal's live folder, else where it was made.
-// `ps`: panes(), read once by the caller (each read copies every pane).
-function place(s, ps) {
-  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
-  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
-}
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 
@@ -45,6 +43,10 @@ const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b
 
 export default class Spaces extends View {
   init(_props, cx) {
+    // The same mod draws its own popups: the space menu and the worktree clean-up dialog.
+    const view = props()?.view;
+    if (view === "menu") { this.face = new SpaceMenu(cx); return; }
+    if (view === "cleanup") { this.face = new Cleanup(cx); return; }
     this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
@@ -195,7 +197,7 @@ export default class Spaces extends View {
 
   menu(w) {
     // A popup is as tall as its items; height is only the most.
-    openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
+    openOverlay({ mod: "onyx-spaces", kind: "popup", width: 220, height: 280, props: { view: "menu", space: w.id } });
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
@@ -374,6 +376,7 @@ export default class Spaces extends View {
   }
 
   render() {
+    if (this.face) return this.face.render();
     const t = theme();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
@@ -387,11 +390,18 @@ export default class Spaces extends View {
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
+    // New worktree space: for the shown space's repo, once its git is known.
+    const shownSpace = sp.find((s) => s.active);
+    const repoHere = shownSpace && this.git[where(shownSpace, panes())];
+    const headButton = (id, label, icon, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)
+      .role("button").accessibility_label(label).tooltip(label).hover(s => s.bg(t.hover).text_color(t.foreground))
+      .on_click(action).child(svg(`mods/workspace-chrome/${icon}.svg`).size(14));
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .child(h_flex().id("spaces-heading").h(32).flex_none().pl(16).pr(10).items_center().justify_between().text_size(12).font_medium().text_color(t.dim)
-        .child(div().text_color(t.muted).child("Spaces"))
-        .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).role("button").accessibility_label("New space").hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
+      .child(h_flex().id("spaces-heading").h(32).flex_none().pl(16).pr(10).gap(2).items_center().text_size(12).font_medium().text_color(t.dim)
+        .child(div().flex_1().text_color(t.muted).child("Spaces"))
+        .when(Boolean(repoHere), el => el.child(headButton("space-new-worktree", `New worktree space from ${repoHere.name}`, "git-branch",
+          () => openWorktree(shownSpace.id, "new"))))
+        .child(headButton("space-new", "New space", "plus", () => run("space.new"))))
       .child(v_flex().id("space-list").flex_1().min_h(0).overflow_y_scroll()
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
         .child(v_flex().id("space-content").w_full().flex_none().px(8).pb(8)

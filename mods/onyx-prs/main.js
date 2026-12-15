@@ -1,10 +1,16 @@
 // Onyx PRs: a Pull requests page in the work area (the layout's "view" stack, child "prs"), in the
 // manner of T3 Code's: your pull requests on the left (Review / Assigned / Authored, searchable,
 // sortable, filterable), the one you pick on the right (Summary · Timeline · Code).
-// Reads and acts on GitHub through `gh` only (`gh auth login` once).
+// Reads and acts on GitHub through `gh` only (`gh auth login` once). The header switches gh accounts
+// and can bind one to a repo; Fix CI / Address reviews / Send diff hand an agent a ready prompt;
+// Check out in worktree opens the PR as its own space.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, TextView, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, spaces, panes, focused, layout, theme, shared, setShared, run, agents, knownAgents, window } from "herdr";
+import { exec, spaces, panes, focused, layout, theme, shared, setShared, run, agents, knownAgents, window, readTextFile, appHome, home } from "herdr";
+import { parseDiff, splitDiff, visibleRows, langOf, tokens } from "./diff.js";
+import { THREADS_QUERY, actionsIds, tailLog, parseThreads, askPrompt, ciPrompt, reviewPrompt, diffPrompt } from "./agentic.js";
+import { parseAccounts, activeLogin, boundMismatch, bindRepo } from "./accounts.js";
+import { worktreeRoot, repoName, prWorktreePath } from "./worktree.js";
 
 const FIELDS = "number title url state isDraft merged additions deletions changedFiles createdAt updatedAt author{login} " +
   "repository{nameWithOwner} labels(first:8){nodes{name color}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
@@ -15,8 +21,9 @@ const VIEW_FIELDS = "number,title,body,state,isDraft,author,headRefName,baseRefN
   "reviewRequests,latestReviews,labels,comments,reviews,commits,statusCheckRollup,updatedAt,mergedAt,url";
 const STATES = { open: "is:open", merged: "is:merged", closed: "is:closed", any: "" };
 const SORTS = [["updated", "Recently updated"], ["created", "Newest"], ["size", "Largest change"]];
-const MAX_DIFF_ROWS = 5000;
 const BADGE = "onyx-prs.badge"; // { review, login, at } — toolbar reads this
+const BINDINGS = "onyx-prs.bindings"; // localStorage: { "owner/name": { login, host } }
+const MAX_CI_LOGS = 6; // failing jobs whose logs Fix CI fetches
 const LIST_CACHE = "onyx-prs.list"; // stale-while-revalidate: paint last list, refresh in background
 const DETAIL_CACHE_MAX = 8;
 
@@ -82,29 +89,14 @@ export function parseDetail(json) {
     add: d.additions, del: d.deletions, files: d.changedFiles, comments: (d.comments ?? []).length,
     reviewers: [...reviewers].map(([name, state]) => ({ name, state })),
     labels: (d.labels ?? []).map((l) => ({ name: l.name, color: l.color })),
-    checks: (d.statusCheckRollup ?? []).map((c) => ({ name: c.name ?? c.context, url: c.detailsUrl ?? c.targetUrl, outcome: outcome(c) })),
+    checks: (d.statusCheckRollup ?? []).map((c) => ({ name: c.name ?? c.context, url: c.detailsUrl ?? c.targetUrl, workflow: c.workflowName || null, outcome: outcome(c) })),
     timeline, paths,
   };
 }
 
-// A unified diff -> rows: { t: "file", path } | { t: "hunk"|"add"|"del"|"ctx", text }. Capped.
-export function parseDiff(text) {
-  const rows = [];
-  let inHunk = false;
-  for (const line of text.split("\n")) {
-    if (rows.length >= MAX_DIFF_ROWS) { rows.push({ t: "hunk", text: "… diff truncated, see it on GitHub" }); break; }
-    if (line.startsWith("diff --git ")) { rows.push({ t: "file", path: line.slice(11).split(" b/").pop() }); inHunk = false; }
-    else if (line.startsWith("@@")) { rows.push({ t: "hunk", text: line }); inHunk = true; }
-    else if (!inHunk) continue; // index / ---/+++ / mode lines
-    else if (line.startsWith("+")) rows.push({ t: "add", text: line });
-    else if (line.startsWith("-")) rows.push({ t: "del", text: line });
-    else if (line.startsWith(" ")) rows.push({ t: "ctx", text: line });
-  }
-  return rows;
-}
-
-export function filePaths(rows) {
-  return rows.filter((r) => r.t === "file").map((r) => r.path);
+// A failed exec -> the line worth showing.
+export function why(r) {
+  return String(r?.stderr ?? "").trim().split("\n").pop() || `exit ${r?.code}`;
 }
 
 export function ago(ms, now = Date.now()) {
@@ -140,11 +132,24 @@ export function openAfterLoad(quiet, selectedKey, data, firstKey) {
 // ── the view ───────────────────────────────────────────────────────────────────────────────────
 
 const ICONS = "mods/gh-prs/icons"; // herdr-github's, installed as gh-prs by install.sh
+const CHROME = "mods/workspace-chrome"; // Herdr's shipped icons
 const ico = (name, color, size = 14) => svg(`${ICONS}/${name}.svg`).flex_none().size(size).text_color(color);
+const chev = (open, color, size = 12) => svg(`${CHROME}/chevron-${open ? "down" : "right"}.svg`).flex_none().size(size).text_color(color);
 const MONO = "JetBrains Mono";
 const HUES = ["#b8893a", "#5a7fb0", "#4a9a78", "#a66b8a", "#7a6aa8", "#a86b78", "#4a9a9a"];
-const ADD_WASH = "rgba(120, 190, 120, 0.18)", DEL_WASH = "rgba(220, 100, 110, 0.22)";
-const HEAD_H = 30, ROW_H = 54, DIFF_H = 18, FILE_H = 30;
+// GPUI takes hex colours, not rgba(): a theme colour with an alpha byte (theme colours are #rrggbb).
+const wash = (c, alpha) => (/^#[0-9a-f]{6}$/i.test(c ?? "") ? c + alpha : c);
+const HEAD_H = 30, ROW_H = 54, DIFF_H = 20, FILE_H = 32, GUTTER = 44;
+
+// Never rejects: a gh/git that can't start reads as a failed run.
+const gh = (args, opts) => exec("gh", args, opts).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+const git = (args, opts) => exec("git", args, opts).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+
+// Where a space is now: its first terminal's live folder, else where it was made.
+function place(s, ps) {
+  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+}
 
 const avatar = (t, name, size = 16) => div().size(size).flex_none().rounded_full().flex().items_center().justify_center()
   .text_size(Math.round(size * 0.6)).font_bold().text_color(t.background)
@@ -168,7 +173,12 @@ export default class Prs extends View {
     this.query = ""; this.menu = null; this.login = shared(BADGE)?.login ?? "";
     this.sel = null; this.tab = "summary"; this.detail = null; this.diff = null;
     this.compose = null; // null | "comment" | "changes"
-    this.codeFile = null; // selected path in Code tab
+    this.codeFile = null; // Code tab: index of the picked file (the one "Send file" sends)
+    this.collapsed = new Set(); // Code tab: indexes of folded files
+    this.accounts = []; // gh auth status: [{ host, login, active, ok }]
+    this.bindings = this.readBindings(); // repo -> the gh account its reviews must use
+    this.menuRepos = []; // repos the accounts menu offers to bind (focused folder's, picked PR's)
+    this.busy = {}; // action -> true while it runs (ci, reviews, worktree, switch)
     this.repoCache = {}; // cwd -> nameWithOwner
     this.detailCache = {}; // pr.key -> detail (session only; avoids re-waiting on re-pick)
     this.queuedLoad = null; // coalesce refreshes while a fetch is in flight
@@ -189,7 +199,7 @@ export default class Prs extends View {
     } else {
       this.load(cx);
     }
-    this.refreshLogin(cx);
+    this.refreshAccounts(cx);
     // Faster while the page is open; always refresh the toolbar badge. True push needs gh event listen (preview).
     cx.timer.every(45000, (cx) => { if (this.shown()) this.load(cx, { quiet: true }); });
     cx.timer.every(180000, (cx) => { if (!this.shown()) this.load(cx, { quiet: true }); });
@@ -252,14 +262,67 @@ export default class Prs extends View {
     setShared(BADGE, { review, login: this.login || shared(BADGE)?.login || "", at: Date.now() });
   }
 
-  refreshLogin(cx) {
+  // Every signed-in gh account; the active one is the page's login. Older gh has no --json: read its text.
+  refreshAccounts(cx) {
     cx.spawn(async (cx) => {
-      const r = await exec("gh", ["api", "user", "-q", ".login"]).catch(() => null);
-      if (r?.code === 0) {
-        this.login = r.stdout.trim();
-        this.publishBadge();
-        cx.notify();
+      const r = await gh(["auth", "status", "--json", "hosts"]);
+      let list = r.code === 0 ? parseAccounts(r.stdout) : [];
+      if (!list.length) {
+        const plain = await gh(["auth", "status"]);
+        list = parseAccounts(`${plain.stdout}\n${plain.stderr}`);
       }
+      this.accounts = list;
+      const login = activeLogin(list);
+      if (login && login !== this.login) { this.login = login; this.publishBadge(); }
+      cx.notify();
+    });
+  }
+
+  switchAccount(a, cx) {
+    this.menu = null;
+    if (this.busy.switch || a.active) return cx.notify();
+    this.busy.switch = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await gh(["auth", "switch", "-h", a.host, "-u", a.login]);
+      this.busy.switch = false;
+      if (r.code !== 0) return this.say(why(r), cx, true);
+      this.login = a.login;
+      this.accounts = this.accounts.map((x) => (x.host === a.host ? { ...x, active: x.login === a.login } : x));
+      this.detailCache = {};
+      this.publishBadge();
+      this.say(`gh now uses ${a.login}`, cx);
+      this.load(cx); // @me is someone else now
+      this.refreshAccounts(cx);
+    });
+  }
+
+  readBindings() {
+    try { return JSON.parse(localStorage.getItem(BINDINGS) || "{}") ?? {}; } catch { return {}; }
+  }
+
+  bind(repo, login, cx) {
+    this.bindings = bindRepo(this.bindings, repo, login);
+    localStorage.setItem(BINDINGS, JSON.stringify(this.bindings));
+    this.menu = null;
+    this.say(login ? `${repo} reviews use ${login}` : `${repo} is no longer bound`, cx);
+  }
+
+  // The gh login a review of `pr` must use when the active one differs, else null.
+  mismatch(pr) {
+    return pr ? boundMismatch(this.bindings, pr.repo, this.login || shared(BADGE)?.login || "") : null;
+  }
+
+  openAccounts(cx) {
+    if (this.menu === "accounts") { this.menu = null; return cx.notify(); }
+    this.menu = "accounts";
+    this.menuRepos = this.sel ? [this.sel.repo] : [];
+    cx.notify();
+    this.refreshAccounts(cx);
+    cx.spawn(async (cx) => {
+      const repo = await this.focusedRepo();
+      if (repo && !this.menuRepos.some((r) => r.toLowerCase() === repo.toLowerCase())) this.menuRepos = [repo, ...this.menuRepos];
+      cx.notify();
     });
   }
 
@@ -280,18 +343,22 @@ export default class Prs extends View {
     return name;
   }
 
-  async findSpaceForRepo(repo) {
+  // The space working on `repo`: one on `branch` (a PR's worktree) first, else the first.
+  async findSpaceForRepo(repo, branch) {
     const want = repo.toLowerCase();
     const ps = panes();
+    let first = null;
     for (const s of spaces()) {
-      const tabs = new Set((s.tabs ?? []).map((c) => c.id));
-      const cwd = ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+      const cwd = place(s, ps);
       if (!cwd) continue;
       const on = s.machine ?? undefined;
       const name = await this.repoAt(cwd, on);
-      if (name.toLowerCase() === want) return { id: s.id, cwd, on };
+      if (name.toLowerCase() !== want) continue;
+      const hit = { id: s.id, cwd, on };
+      if (!branch || s.branch === branch) return hit;
+      first ??= hit;
     }
-    return null;
+    return first;
   }
 
   load(cx, opts = {}) {
@@ -349,15 +416,15 @@ export default class Prs extends View {
 
   pick(pr, cx) {
     this.sel = pr; this.tab = "summary"; this.diff = null; this.compose = null;
-    this.codeFile = null; this.dscroll = VirtualListScrollHandle.new();
+    this.codeFile = null; this.collapsed = new Set(); this.dscroll = VirtualListScrollHandle.new();
     const cached = this.detailCache[pr.key];
     this.detail = cached || null; // show last detail instantly when re-opening the same PR
     this.writeListCache();
     cx.notify();
     cx.spawn(async (cx) => {
-      const r = await exec("gh", ["pr", "view", String(pr.number), "-R", pr.repo, "--json", VIEW_FIELDS]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      const r = await gh(["pr", "view", String(pr.number), "-R", pr.repo, "--json", VIEW_FIELDS]);
       if (this.sel?.key !== pr.key) return;
-      this.detail = r.code !== 0 ? { error: r.stderr.trim().split("\n").pop() || `gh exit ${r.code}` } : parseDetail(r.stdout);
+      this.detail = r.code !== 0 ? { error: why(r) } : parseDetail(r.stdout);
       if (r.code === 0) this.rememberDetail(pr.key, this.detail);
       cx.notify();
     });
@@ -369,9 +436,9 @@ export default class Prs extends View {
     if (tab !== "code" || this.diff || !pr) return;
     this.diff = { loading: true };
     cx.spawn(async (cx) => {
-      const r = await exec("gh", ["pr", "diff", String(pr.number), "-R", pr.repo, "--color", "never"]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      const r = await gh(["pr", "diff", String(pr.number), "-R", pr.repo, "--color", "never"]);
       if (this.sel?.key !== pr.key) return;
-      this.diff = r.code === 0 ? { rows: parseDiff(r.stdout) } : { error: r.stderr.trim().split("\n").pop() || `gh exit ${r.code}` };
+      this.diff = r.code === 0 ? { rows: parseDiff(r.stdout), files: splitDiff(r.stdout), raw: r.stdout } : { error: why(r) };
       cx.notify();
     });
   }
@@ -398,13 +465,70 @@ export default class Prs extends View {
     if (!here || here.toLowerCase() !== pr.repo.toLowerCase()) {
       return this.say(`No space is ${pr.repo}. Copy the command and run it there.`, cx, true);
     }
-    const r = await exec("gh", ["pr", "checkout", String(pr.number), "-R", pr.repo], { cwd, on });
+    const r = await gh(["pr", "checkout", String(pr.number), "-R", pr.repo], { cwd, on });
     if (r.code === 0) this.say(`Checked out #${pr.number} in ${cwd}`, cx);
-    else this.say(r.stderr.trim().split("\n").pop() || `gh exit ${r.code}`, cx, true);
+    else this.say(why(r), cx, true);
+  }
+
+  // A new git worktree on the PR, opened as its own space: the main checkout keeps its uncommitted work.
+  // <worktrees.directory>/<repo>/pr-<n>; one already there is opened again.
+  checkoutWorktree(cx) {
+    const pr = this.sel;
+    if (!pr || this.busy.worktree) return;
+    this.busy.worktree = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { await this.doWorktree(pr, cx); } finally { this.busy.worktree = false; cx.notify(); }
+    });
+  }
+
+  async doWorktree(pr, cx) {
+    const hit = await this.findSpaceForRepo(pr.repo);
+    if (!hit) return this.say(`No space is ${pr.repo}: open the repo as a space first.`, cx, true);
+    const on = hit.on;
+    const common = await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: hit.cwd, on });
+    if (common.code !== 0) return this.say(why(common), cx, true);
+    const repoDir = common.stdout.trim().replace(/\/\.git$/, "");
+    const userHome = on ? (await exec("sh", ["-c", 'printf %s "$HOME"'], { on }).catch(() => null))?.stdout?.trim() : home();
+    if (!userHome) return this.say("Couldn't find that machine's home folder.", cx, true);
+    let path;
+    try { path = prWorktreePath(worktreeRoot(await readTextFile(`${appHome()}/settings.json`), userHome), repoName(common.stdout.trim()), pr.number); }
+    catch (e) { return this.say(String(e?.message ?? e), cx, true); }
+    const list = await git(["worktree", "list", "--porcelain"], { cwd: repoDir, on });
+    if (list.code === 0 && list.stdout.split("\n").includes(`worktree ${path}`)) {
+      this.openSpaceAt(path, on);
+      return this.say(`Opened the worktree for #${pr.number}`, cx);
+    }
+    this.say(`Making a worktree for #${pr.number}…`, cx);
+    const add = await git(["worktree", "add", "--detach", path], { cwd: repoDir, on, timeout: 600000 });
+    if (add.code !== 0) return this.say(why(add), cx, true);
+    // gh fetches the PR (forks too) and makes its branch; a branch already checked out elsewhere stays detached.
+    const checkout = ["pr", "checkout", String(pr.number), "-R", pr.repo];
+    let r = await gh(checkout, { cwd: path, on, timeout: 600000 });
+    if (r.code !== 0 && /already (checked out|used by worktree)/i.test(r.stderr)) r = await gh([...checkout, "--detach"], { cwd: path, on, timeout: 600000 });
+    if (r.code !== 0) {
+      await git(["worktree", "remove", "--force", path], { cwd: repoDir, on });
+      return this.say(why(r), cx, true);
+    }
+    this.openSpaceAt(path, on);
+    this.say(`Checked out #${pr.number} in its own worktree`, cx);
+  }
+
+  // Show the space whose terminal is in `path`, or start one there (unnamed: it follows the folder and
+  // nests under its repo in Spaces).
+  openSpaceAt(path, on) {
+    run("layout.select", { stack: "view", child: "main" });
+    const ps = panes();
+    const inside = (p) => p === path || Boolean(p?.startsWith(`${path}/`));
+    const s = spaces().find((s) => (s.machine ?? null) === (on ?? null) && inside(place(s, ps)));
+    if (s) run("space.select", { id: s.id });
+    else run("space.new", { folder: path, machine: on ?? "" });
   }
 
   reviewAction(kind, cx) {
     // kind: "approve" | "comment" | "changes"
+    const want = this.mismatch(this.sel);
+    if (want) return this.say(`${this.sel.repo} is bound to ${want}: switch accounts first.`, cx, true);
     if (kind === "approve") return cx.spawn((cx) => this.doReview("approve", "", cx));
     this.compose = kind; this.composeInput.set_value(""); cx.notify();
   }
@@ -412,43 +536,99 @@ export default class Prs extends View {
   async doReview(kind, body, cx) {
     const pr = this.sel;
     if (!pr) return;
+    const want = this.mismatch(pr);
+    if (want) return this.say(`${pr.repo} is bound to ${want}: switch accounts first.`, cx, true);
     const args = ["pr", "review", String(pr.number), "-R", pr.repo];
     if (kind === "approve") args.push("--approve");
     else if (kind === "changes") args.push("--request-changes", "-b", body || "Please address the notes above.");
     else args.push("--comment", "-b", body || "Looking good overall.");
-    const r = await exec("gh", args).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+    const r = await gh(args);
     if (r.code === 0) {
       this.compose = null;
       this.say(kind === "approve" ? `Approved #${pr.number}` : kind === "changes" ? `Requested changes on #${pr.number}` : `Commented on #${pr.number}`, cx);
       this.pick(pr, cx);
-    } else this.say(r.stderr.trim().split("\n").pop() || `gh exit ${r.code}`, cx, true);
+    } else this.say(why(r), cx, true);
+  }
+
+  // Starts `prompt` as a new agent tab in the PR's space (its worktree first): the agent working there,
+  // else the first installed one. No agent to start: the prompt goes to the clipboard.
+  async launchAgent(pr, prompt, name, cx) {
+    const hit = await this.findSpaceForRepo(pr.repo, this.detail?.head);
+    const spaceId = hit?.id ?? focused()?.space ?? spaces().find((s) => s.active)?.id;
+    const space = spaces().find((s) => s.id === spaceId);
+    const cwd = hit?.cwd ?? (focused()?.space === spaceId ? focused()?.cwd : null) ?? space?.folder;
+    let argv = null;
+    try {
+      const list = (await knownAgents({ on: space?.machine })).filter((a) => a.installed);
+      const mine = agents().filter((a) => a.space === spaceId);
+      const live = mine.find((a) => a.focused) ?? mine[0];
+      argv = (live && list.find((k) => k.key === live.program?.key)?.run) ?? list[0]?.run ?? null;
+    } catch { /* no agent list: copy instead */ }
+    if (!argv || !spaceId) {
+      cx.write_to_clipboard(prompt);
+      const a = agents().find((x) => x.space === spaceId) ?? agents()[0];
+      if (a) run("agent.focus", { terminal: a.address });
+      return this.say(`${name}: prompt copied — paste it into an agent.`, cx);
+    }
+    run("layout.select", { stack: "view", child: "main" });
+    run("tab.new", { space: spaceId, folder: cwd, argv, name, task: prompt });
+    this.say(`Started ${name}`, cx);
   }
 
   askAgent(cx) {
+    const pr = this.sel;
+    if (pr) cx.spawn((cx) => this.launchAgent(pr, askPrompt(pr), `Review #${pr.number}`, cx));
+  }
+
+  // Runs one agent action at a time per kind; `work` returns the prompt, or null when it said why not.
+  agentAction(kind, cx, work) {
+    const pr = this.sel, d = this.detail;
+    if (!pr || !d || d.error || this.busy[kind]) return;
+    this.busy[kind] = true;
+    cx.notify();
     cx.spawn(async (cx) => {
-      const pr = this.sel;
-      if (!pr) return;
-      const prompt = `Review GitHub pull request ${pr.repo}#${pr.number}: ${pr.title}\n${pr.url}\n\nUse \`gh pr view ${pr.number} -R ${pr.repo}\` and \`gh pr diff ${pr.number} -R ${pr.repo}\`. Focus on correctness, security, and missing tests. Summarize findings as a checklist.`;
-      const hit = await this.findSpaceForRepo(pr.repo);
-      const spaceId = hit?.id ?? focused()?.space ?? spaces().find((s) => s.active)?.id;
-      const cwd = hit?.cwd ?? focused()?.cwd ?? spaces().find((s) => s.id === spaceId)?.folder;
-      const machine = spaces().find((s) => s.id === spaceId)?.machine;
-      let argv = null;
       try {
-        const list = (await knownAgents({ on: machine })).filter((a) => a.installed);
-        const live = agents().find((a) => a.space === spaceId && a.program?.run);
-        argv = live?.program?.run ?? list[0]?.run ?? null;
-      } catch { /* fall through */ }
-      if (!argv || !spaceId) {
-        cx.write_to_clipboard(prompt);
-        const a = agents().find((x) => x.space === spaceId) ?? agents()[0];
-        if (a) run("agent.focus", { terminal: a.address });
-        return this.say("Review prompt copied — paste into an agent.", cx);
-      }
-      run("layout.select", { stack: "view", child: "main" });
-      run("tab.new", { space: spaceId, folder: cwd, argv, name: `Review #${pr.number}`, task: prompt });
-      this.say(`Started agent review for #${pr.number}`, cx);
+        const out = await work(pr, d, cx);
+        if (out && this.sel?.key === pr.key) await this.launchAgent(pr, out.prompt, out.name, cx);
+      } finally { this.busy[kind] = false; cx.notify(); }
     });
+  }
+
+  // Fix CI: the failing jobs' failed-step logs (GitHub Actions; other CI by link) in one prompt.
+  fixCI(cx) {
+    this.agentAction("ci", cx, async (pr, d, cx) => {
+      const failing = d.checks.filter((c) => c.outcome === "fail");
+      if (!failing.length) { this.say("No failing checks.", cx); return null; }
+      this.say(`Reading the logs of ${failing.length} failing check${failing.length === 1 ? "" : "s"}…`, cx);
+      const failures = await Promise.all(failing.slice(0, MAX_CI_LOGS).map(async (c) => {
+        const ids = actionsIds(c.url);
+        if (!ids) return { ...c, why: "not a GitHub Actions job" };
+        const r = await gh(["run", "view", ...(ids.job ? ["--job", ids.job] : [ids.run]), "-R", pr.repo, "--log-failed"], { timeout: 90000 });
+        return r.code === 0 && r.stdout.trim() ? { ...c, log: tailLog(r.stdout) } : { ...c, why: r.code === 0 ? "no failed step logged" : why(r) };
+      }));
+      return { prompt: ciPrompt(pr, d, failures, failing.length), name: `Fix CI #${pr.number}` };
+    });
+  }
+
+  // Address reviews: every unresolved review thread (and reviews asking for changes) as a checklist.
+  addressReviews(cx) {
+    this.agentAction("reviews", cx, async (pr, d, cx) => {
+      const [owner, name] = pr.repo.split("/");
+      const r = await gh(["api", "graphql", "-f", `query=${THREADS_QUERY}`, "-f", `o=${owner}`, "-f", `n=${name}`, "-F", `p=${pr.number}`]);
+      if (r.code !== 0) { this.say(why(r), cx, true); return null; }
+      const found = parseThreads(r.stdout);
+      if (!found.threads.length && !found.asks.length) { this.say(`No unresolved review comments on #${pr.number}.`, cx); return null; }
+      return { prompt: reviewPrompt(pr, d, found), name: `Reviews #${pr.number}` };
+    });
+  }
+
+  // Send diff / Send file: the PR's diff (or one file's piece) for the agent to review.
+  sendDiff(file, cx) {
+    const pr = this.sel, x = this.diff;
+    if (!pr || !x?.raw) return;
+    const piece = file == null ? null : x.files[file];
+    const prompt = diffPrompt(pr, piece?.path ?? null, piece?.text ?? x.raw);
+    cx.spawn((cx) => this.launchAgent(pr, prompt, piece ? `Diff ${piece.path.split("/").pop()}` : `Diff #${pr.number}`, cx));
   }
 
   setPref(name, value, cx, reload = false) {
@@ -472,10 +652,10 @@ export default class Prs extends View {
       .cursor_pointer().hover((s) => s.opacity(0.92)).on_click(action).child(label);
   }
 
-  ghostButton(t, id, label, action) {
+  ghostButton(t, id, label, action, icon) {
     return h_flex().id(id).h(28).px(10).gap(6).items_center().flex_none().rounded(7).border_1().border_color(t.border)
       .text_size(12.5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click(action).child(label);
+      .on_click(action).when(icon != null, (el) => el.child(icon)).child(label);
   }
 
   toolbar(t) {
@@ -490,6 +670,41 @@ export default class Prs extends View {
       .child(div().id("refresh").size(28).flex_none().flex().items_center().justify_center().rounded(7).border_1().border_color(t.border)
         .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Refresh").on_click((_e, cx) => this.load(cx))
         .child(svg("mods/onyx-quota/refresh.svg").size(14).text_color(t.dim).when(this.loading, (el) => el.spin(900))));
+  }
+
+  // The header's account dropdown: switch gh's active account, bind a repo's reviews to one, add one.
+  accountsMenu(t) {
+    const login = this.login || shared(BADGE)?.login || "";
+    const list = this.accounts.length ? this.accounts : login ? [{ host: "github.com", login, active: true, ok: true }] : [];
+    const row = (id, kids, act) => h_flex().id(id).h(28).px(8).gap(8).items_center().rounded(5).text_size(12.5).text_color(t.foreground)
+      .when(Boolean(act), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => act(cx)))
+      .children(kids);
+    const mark = (on) => div().w(12).flex_none().text_color(t.accent ?? t.ansi4).child(on ? "✓" : "");
+    const label = (text) => div().px(8).pt(6).pb(2).text_size(11).font_semibold().text_color(t.dim).child(text);
+    const sep = () => div().mx(6).my(4).h(1).bg(t.border);
+    const binds = this.menuRepos.map((repo) => {
+      const b = this.bindings[repo.toLowerCase()];
+      return b
+        ? row(`unbind-${repo}`, [mark(true), div().flex_1().min_w(0).truncate().child(`${repo} → ${b.login}`),
+            div().flex_none().text_size(11.5).text_color(t.muted).child("Unbind")], (cx) => this.bind(repo, null, cx))
+        : row(`bind-${repo}`, [mark(false), div().flex_1().min_w(0).truncate().text_color(login ? t.foreground : t.dim)
+            .child(`Review ${repo} only as ${login || "…"}`)], login ? (cx) => this.bind(repo, login, cx) : null);
+    });
+    return v_flex().flex_none().mx(12).mb(8).p(4).rounded(8).border_1().border_color(t.border).bg(t.popover ?? t.chrome)
+      .child(label("GitHub accounts"))
+      .when(!list.length, (el) => el.child(div().px(8).py(4).text_size(12).text_color(t.dim).child("Reading gh auth status…")))
+      .children(list.map((a, i) => row(`acct-${i}`, [mark(a.active), avatar(t, a.login, 16),
+        div().flex_1().min_w(0).truncate().child(a.login),
+        div().flex_none().text_size(11.5).text_color(a.ok ? t.dim : t.ansi1).child(!a.ok ? "signed out" : a.host === "github.com" ? (a.active ? "active" : "") : a.host)],
+        a.active || !a.ok ? null : (cx) => this.switchAccount(a, cx))))
+      .when(binds.length > 0, (el) => el.child(sep()).child(label("Bind to this account")).children(binds))
+      .child(sep())
+      .child(row("acct-add", [mark(false), div().flex_1().text_color(t.muted).child("Add an account… (gh auth login)")], (cx) => {
+        this.menu = null;
+        run("layout.select", { stack: "view", child: "main" });
+        run("tab.new", { name: "gh auth login", argv: ["gh", "auth", "login"] });
+        cx.notify();
+      }));
   }
 
   menuView(t) {
@@ -612,6 +827,10 @@ export default class Prs extends View {
     const cmd = `gh pr checkout ${pr.number}`;
     const flat = (el) => el.border_b_1().border_color(t.border);
     const open = !merged && !closed;
+    const attention = t.blocked ?? t.ansi3;
+    const want = this.mismatch(pr);
+    const wantAcct = want ? this.accounts.find((a) => a.ok && a.login.toLowerCase() === want.toLowerCase()) : null;
+    const reviewed = Boolean(d?.timeline?.some((e) => e.kind === "review"));
 
     const branch = (label, value) => v_flex().flex_1().min_w(0).gap(4)
       .child(div().text_size(11).font_semibold().text_color(t.muted).child(label))
@@ -623,8 +842,16 @@ export default class Prs extends View {
           .on_click((_e, cx) => cx.open_url(pr.url)).child(div().min_w(0).truncate().child(`${pr.repo} #${pr.number}`)).child(ico("external", t.dim, 11)))
         .child(h_flex().h(24).px(8).gap(5).items_center().flex_none().rounded(5).border_1().border_color(t.border).text_size(12).text_color(stateColor)
           .child(ico(merged ? "merged" : closed ? "closed" : pr.draft ? "draft" : "pr", stateColor, 12)).child(stateWord))
-        .when(open, (el) => el.child(this.primaryButton(t, "checkout", "Check out", (_e, cx) => this.checkout(cx)))))
+        .when(open, (el) => el
+          .child(this.ghostButton(t, "checkout-wt", this.busy.worktree ? "Making worktree…" : "In worktree", (_e, cx) => this.checkoutWorktree(cx),
+            ico("worktree", t.dim, 13)).tooltip("Check out in a new git worktree, opened as its own space: your checkout stays as it is"))
+          .child(this.primaryButton(t, "checkout", "Check out", (_e, cx) => this.checkout(cx)))))
       .child(div().text_size(17).font_semibold().text_color(t.foreground).line_height(1.3).child(pr.title))
+      .when(Boolean(want), (el) => el.child(h_flex().px(10).py(6).gap(8).items_center().rounded(6).border_1()
+        .border_color(wash(attention, "66")).bg(wash(attention, "14")).text_size(12)
+        .child(div().flex_1().min_w(0).text_color(attention)
+          .child(`${pr.repo} is bound to ${want}, gh is ${this.login}: reviews wait until you switch${wantAcct ? "" : " (sign in with gh auth login)"}.`))
+        .when(Boolean(wantAcct), (el) => el.child(this.ghostButton(t, "switch-bound", `Switch to ${want}`, (_e, cx) => this.switchAccount(wantAcct, cx))))))
       .child(h_flex().gap(8).flex_wrap().items_center().text_size(12.5)
         .child(avatar(t, pr.author, 18)).child(div().min_w(0).truncate().text_color(t.foreground).child(pr.author))
         .child(div().min_w(0).truncate().text_color(t.muted).child(`updated ${ago(pr.updated)}`))
@@ -648,7 +875,11 @@ export default class Prs extends View {
           .child(this.ghostButton(t, "approve", "Approve", (_e, cx) => this.reviewAction("approve", cx)))
           .child(this.ghostButton(t, "comment", "Comment", (_e, cx) => this.reviewAction("comment", cx)))
           .child(this.ghostButton(t, "changes", "Request changes", (_e, cx) => this.reviewAction("changes", cx))))
-        .child(this.ghostButton(t, "ask-agent", "Ask agent", (_e, cx) => this.askAgent(cx))))
+        .child(this.ghostButton(t, "ask-agent", "Ask agent", (_e, cx) => this.askAgent(cx)))
+        .when(failed > 0, (el) => el.child(this.ghostButton(t, "fix-ci", this.busy.ci ? "Reading logs…" : `Fix CI · ${failed}`,
+          (_e, cx) => this.fixCI(cx), ico("cross", t.ansi1, 12)).tooltip("Hand an agent the failing checks' logs to diagnose and fix")))
+        .when(open && reviewed, (el) => el.child(this.ghostButton(t, "address-reviews", this.busy.reviews ? "Reading reviews…" : "Address reviews",
+          (_e, cx) => this.addressReviews(cx)).tooltip("Hand an agent the unresolved review comments as a checklist"))))
       .when(Boolean(this.note), (el) => el.child(div().text_size(12).text_color(this.noteErr ? t.ansi1 : t.muted).child(this.note)));
 
     const tabs = flat(h_flex().flex_none().px(20).gap(4).flex_wrap().items_center())
@@ -664,7 +895,7 @@ export default class Prs extends View {
 
     const body = !d ? v_flex().p(20).gap(12).child(skeleton(t, 180)).child(skeleton(t, 260)).child(skeleton(t, 120))
       : d.error ? div().p(20).text_size(12.5).text_color(t.ansi1).child(d.error)
-      : this.tab === "timeline" ? this.timelineView(t, d) : this.tab === "code" ? this.codeView(t, d) : this.summaryView(t, d);
+      : this.tab === "timeline" ? this.timelineView(t, d) : this.tab === "code" ? this.codeView(t) : this.summaryView(t, d);
     return v_flex().flex_1().min_w(0).h_full().child(head).child(tabs).child(body)
       .when(Boolean(this.compose), (el) => el.child(this.composeBar(t)));
   }
@@ -710,51 +941,122 @@ export default class Prs extends View {
       }));
   }
 
-  codeView(t, d) {
+  toggleFile(i, cx) {
+    if (this.collapsed.has(i)) this.collapsed.delete(i); else this.collapsed.add(i);
+    cx.notify();
+  }
+
+  foldAll(cx) {
+    this.collapsed = this.collapsed.size ? new Set() : new Set(this.diff?.files?.map((_f, i) => i) ?? []);
+    cx.notify();
+  }
+
+  // Pick a file in the sidebar: it opens, and the diff scrolls so its header sits at the top.
+  // scroll_to_item brings a row to the *near* edge: going down, aim at the last row that fits below the header.
+  focusFile(i, cx) {
+    this.codeFile = i;
+    this.collapsed.delete(i);
+    const rows = visibleRows(this.diff?.rows ?? [], this.collapsed);
+    const at = rows.findIndex((r) => r.t === "file" && r.file === i);
+    if (at < 0) {
+      this.say("That file is past the in-app diff limit: Send file still sends it, GitHub shows it.", cx);
+      return cx.notify();
+    }
+    const height = (r) => (r.t === "file" ? FILE_H : DIFF_H);
+    let top = 0;
+    for (let k = 0; k < at; k++) top += height(rows[k]);
+    const view = this.dscroll.viewport_size().height;
+    let target = at;
+    if (view > 0 && top > this.dscroll.offset().y) {
+      let used = height(rows[at]);
+      while (target + 1 < rows.length && used + height(rows[target + 1]) <= view) used += height(rows[++target]);
+    }
+    this.dscroll.scroll_to_item(target);
+    cx.notify();
+  }
+
+  codeView(t) {
     const x = this.diff;
     if (!x || x.loading) return v_flex().p(20).gap(10).child(skeleton(t, 200)).child(skeleton(t, 280)).child(skeleton(t, 160));
     if (x.error) return div().p(20).text_size(12.5).text_color(t.ansi1).child(x.error);
-    const rows = x.rows;
-    if (!rows.length) return div().p(20).text_size(12.5).text_color(t.dim).child("No diff to show.");
-    const paths = (d?.paths?.length ? d.paths : filePaths(rows));
-    const filter = this.codeFile;
-    const shown = filter
-      ? (() => {
-          const out = []; let keep = false;
-          for (const r of rows) {
-            if (r.t === "file") keep = r.path === filter;
-            if (keep) out.push(r);
-          }
-          return out;
-        })()
-      : rows;
-    const tone = { add: [ADD_WASH, t.ansi2], del: [DEL_WASH, t.ansi1], ctx: [null, t.muted], hunk: [null, t.dim] };
+    const files = x.files;
+    if (!files.length) return div().p(20).text_size(12.5).text_color(t.dim).child("No diff to show.");
+    const rows = visibleRows(x.rows, this.collapsed);
+    const langs = files.map((f) => langOf(f.path));
+    const tint = { kw: t.ansi5, str: t.ansi6, num: t.ansi4, com: t.dim };
+    const picked = this.codeFile != null ? files[this.codeFile] : null;
+    const add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
+    const counts = (a, r, size) => h_flex().flex_none().gap(4).font_family(MONO).text_size(size)
+      .child(div().text_color(t.ansi2).child(`+${a}`)).child(div().text_color(t.ansi1).child(`-${r}`));
+    const small = (id, label, act, tip) => h_flex().id(id).h(24).px(8).gap(5).items_center().flex_none().rounded(6).border_1().border_color(t.border)
+      .text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(Boolean(tip), (el) => el.tooltip(tip)).on_click(act).child(label);
+
+    // Rows are drawn inside the list's layout pass: no handlers here (clicks go through on_item_click).
+    const num = (v) => div().w(GUTTER).flex_none().pr(8).flex().justify_end().text_size(11).text_color(t.dim).child(v == null ? "" : String(v));
     const el = (r) => {
-      if (r.t === "file") return h_flex().h(FILE_H).px(20).items_center().border_b_1().border_color(t.border).font_family(MONO).text_size(12.5).text_color(t.foreground).bg(t.chrome).child(div().min_w(0).truncate().child(r.path));
-      const [bg, fg] = tone[r.t];
-      return h_flex().h(DIFF_H).px(20).items_center().font_family(MONO).text_size(12).text_color(fg).when(Boolean(bg), (e) => e.bg(bg))
-        .child(div().truncate().child(r.text.replace(/\t/g, "    ")));
+      if (r.t === "file") {
+        const f = files[r.file] ?? r;
+        return h_flex().h(FILE_H).px(12).gap(8).items_center().border_b_1().border_color(t.border).cursor_pointer()
+          .bg(this.codeFile === r.file ? (t.raised ?? t.selected) : t.chrome)
+          .child(chev(!this.collapsed.has(r.file), t.muted))
+          .child(div().flex_1().min_w(0).truncate().font_family(MONO).text_size(12.5).text_color(t.foreground).child(r.path))
+          .child(counts(f.add, f.del, 11.5));
+      }
+      if (r.t === "hunk" || r.t === "note") {
+        return h_flex().h(DIFF_H).pl(GUTTER * 2 + 14).pr(12).items_center().bg(t.hover).font_family(MONO).text_size(11.5).text_color(t.dim)
+          .child(div().min_w(0).truncate().child(r.text));
+      }
+      const [bg, sign, signColor] = r.t === "add" ? [wash(t.ansi2, "24"), "+", t.ansi2] : r.t === "del" ? [wash(t.ansi1, "26"), "-", t.ansi1] : [null, "", t.dim];
+      return h_flex().h(DIFF_H).items_center().font_family(MONO).text_size(12).when(Boolean(bg), (e) => e.bg(bg))
+        .child(num(r.o)).child(num(r.n))
+        .child(div().w(14).flex_none().text_color(signColor).child(sign))
+        .child(h_flex().flex_1().min_w(0).overflow_hidden().pr(12).text_color(r.t === "ctx" ? t.muted : t.foreground)
+          .children(tokens(r.text.replace(/\t/g, "    "), langs[r.file]).map((k) =>
+            div().flex_none().whitespace_nowrap().when(k.k !== "txt", (e) => e.text_color(tint[k.k])).child(k.s))));
     };
-    const ghDiff = this.sel ? `${this.sel.url}/files` : null;
-    return h_flex().flex_1().min_h(0).min_w(0)
-      .child(v_flex().w(200).flex_none().h_full().border_r_1().border_color(t.border).bg(t.chrome)
-        .child(h_flex().h(34).px(12).items_center().justify_between().border_b_1().border_color(t.border)
-          .child(div().text_size(11.5).font_semibold().text_color(t.muted).child(`Files · ${paths.length}`))
-          .when(Boolean(ghDiff), (el) => el.child(div().id("code-gh").text_size(11).text_color(t.dim).cursor_pointer()
-            .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => cx.open_url(ghDiff)).child("GitHub"))))
-        .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().py(6)
-          .child(h_flex().id("file-all").h(26).px(12).items_center().cursor_pointer().text_size(12)
-            .bg(!filter ? (t.raised ?? t.selected) : t.chrome).text_color(!filter ? t.foreground : t.muted)
-            .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.codeFile = null; this.dscroll = VirtualListScrollHandle.new(); cx.notify(); })
-            .child("All files"))
-          .children(paths.map((p, i) => h_flex().id(`file-${i}`).h(26).px(12).items_center().cursor_pointer().font_family(MONO).text_size(11.5)
-            .bg(filter === p ? (t.raised ?? t.selected) : t.chrome).text_color(filter === p ? t.foreground : t.muted)
-            .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.codeFile = p; this.dscroll = VirtualListScrollHandle.new(); cx.notify(); })
-            .child(div().min_w(0).truncate().child(p.split("/").pop()))))))
-      .child(div().relative().flex_1().min_w(0).min_h(0)
-        .child(v_virtual_list("prs-diff", shown.length, shown.map((r) => (r.t === "file" ? FILE_H : DIFF_H)), (i) => `d${filter ?? "all"}-${i}`,
-          (range) => shown.slice(range.start, range.end).map(el)).track_scroll(this.dscroll).size_full())
-        .child(Scrollbar.vertical("prs-diff").absolute().inset_0()));
+
+    const bar = h_flex().flex_none().px(12).py(6).gap(6).flex_wrap().items_center().border_b_1().border_color(t.border).bg(t.chrome)
+      .child(div().text_size(12).font_semibold().text_color(t.muted).child(`${files.length} file${files.length === 1 ? "" : "s"}`))
+      .child(counts(add, del, 11.5))
+      .child(div().flex_1())
+      .child(small("code-fold", this.collapsed.size ? "Expand all" : "Collapse all", (_e, cx) => this.foldAll(cx)))
+      .when(Boolean(picked), (el) => el.child(small("code-send-file", "Send file to agent", (_e, cx) => this.sendDiff(this.codeFile, cx),
+        `Hand an agent the diff of ${picked.path}`)))
+      .child(small("code-send", "Send diff to agent", (_e, cx) => this.sendDiff(null, cx), "Hand an agent this pull request's whole diff"))
+      .child(small("code-gh", "GitHub", (_e, cx) => cx.open_url(`${this.sel.url}/files`), "Open the diff on GitHub"));
+
+    const side = v_flex().w(220).flex_none().h_full().border_r_1().border_color(t.border).bg(t.chrome)
+      .child(v_flex().id("code-files").flex_1().min_h(0).overflow_y_scrollbar().py(6)
+        .children(files.map((f, i) => {
+          const on = this.codeFile === i;
+          return h_flex().id(`file-${i}`).h(26).pl(6).pr(10).gap(4).items_center().cursor_pointer().text_size(11.5)
+            .bg(on ? (t.raised ?? t.selected) : t.chrome).text_color(on ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
+            .tooltip(f.path).on_click((_e, cx) => this.focusFile(i, cx))
+            .child(div().id(`fold-${i}`).size(18).flex_none().flex().items_center().justify_center().rounded(4)
+              .hover((s) => s.bg(t.selected)).tooltip(this.collapsed.has(i) ? "Expand" : "Collapse")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.toggleFile(i, cx); })
+              .child(chev(!this.collapsed.has(i), t.dim, 11)))
+            .child(div().flex_1().min_w(0).truncate().font_family(MONO).child(f.path.split("/").pop()))
+            .child(counts(f.add, f.del, 10.5));
+        })));
+
+    return v_flex().flex_1().min_h(0).min_w(0)
+      .child(bar)
+      // The list needs a definite height: the row stretches its children and the list fills its box absolutely.
+      .child(h_flex().flex_1().min_h(0).min_w(0).items_stretch()
+        .child(side)
+        .child(div().relative().flex_1().min_w(0).min_h(0)
+          .child(v_virtual_list("prs-diff", rows.length, rows.map((r) => (r.t === "file" ? FILE_H : DIFF_H)),
+            (i) => (rows[i].t === "file" ? `f${rows[i].file}` : `r${rows[i].k}`),
+            (range) => rows.slice(range.start, range.end).map(el)).track_scroll(this.dscroll).absolute().inset_0()
+            .on_item_click((key, cx) => {
+              if (key[0] === "f") { const i = Number(key.slice(1)); this.codeFile = i; this.toggleFile(i, cx); return; }
+              const r = x.rows[Number(key.slice(1))];
+              if (r && this.codeFile !== r.file) { this.codeFile = r.file; cx.notify(); }
+            }))
+          .child(Scrollbar.vertical("prs-diff").absolute().inset_0())));
   }
 
   render(_cx) {
@@ -769,18 +1071,25 @@ export default class Prs extends View {
     if (active && !this.wasActive && Date.now() - this.loadedAt > 20000) this.pendingLoad = { quiet: true };
     this.wasActive = active;
     const login = this.login || shared(BADGE)?.login || "";
+    const attention = t.blocked ?? t.ansi3;
+    const want = this.mismatch(this.sel);
+    const acctOpen = this.menu === "accounts";
     return h_flex().id("onyx-prs").size_full().min_w(0).rounded(8).overflow_hidden().bg(t.background).text_size(13)
       .child(v_flex().w("36%").min_w(260).max_w(430).flex_shrink(1).h_full().border_r_1().border_color(t.border).bg(t.chrome)
         .child(h_flex().h(48).flex_none().px(20).gap(8).items_center()
           .child(div().flex_1().text_size(14).font_semibold().text_color(t.foreground).child("Pull requests"))
-          .when(Boolean(login), (el) => el.child(h_flex().id("gh-user").h(24).px(8).gap(5).items_center().rounded(6).border_1().border_color(t.border)
-            .cursor_pointer().tooltip(`gh auth switch -u ${login}`).hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => { const cmd = `gh auth switch -u ${login}`; cx.write_to_clipboard(cmd); this.say(`Copied ${cmd}`, cx); })
-            .child(div().text_size(11.5).text_color(t.muted).child(login)))))
+          .when(Boolean(login) || this.accounts.length > 0, (el) => el.child(h_flex().id("gh-user").h(24).px(8).gap(5).items_center().rounded(6).border_1()
+            .border_color(want ? attention : t.border).bg(acctOpen ? t.selected : t.chrome).cursor_pointer().hover((s) => s.bg(t.hover))
+            .tooltip(want ? `${this.sel.repo} is bound to ${want}` : `gh account ${login}: switch, or bind a repo to it`)
+            .on_click((_e, cx) => this.openAccounts(cx))
+            .when(Boolean(want), (el) => el.child(div().size(6).flex_none().rounded_full().bg(attention)))
+            .child(div().max_w(140).truncate().text_size(11.5).text_color(t.muted).child(this.busy.switch ? "Switching…" : login || "gh"))
+            .child(chev(acctOpen, t.dim, 11)))))
+        .when(acctOpen, (el) => el.child(this.accountsMenu(t)))
         .child(h_flex().flex_none().mx(12).mb(8).h(34).px(10).gap(8).items_center().rounded(8).border_1().border_color(t.border).bg(t.input ?? t.background)
           .child(ico("search", t.dim, 14)).child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground)))
         .child(this.toolbar(t))
-        .when(Boolean(this.menu), (el) => el.child(this.menuView(t)))
+        .when(Boolean(this.menu) && !acctOpen, (el) => el.child(this.menuView(t)))
         .child(this.listView(t)))
       .child(this.detailView(t));
   }

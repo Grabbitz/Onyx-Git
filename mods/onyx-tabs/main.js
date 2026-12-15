@@ -2,6 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, terminals, focused, run, openOverlay, theme, window, layout, settings, nextCommand, shared } from "herdr";
 import { namer } from "./name.js";
+import { tabWarning } from "./quota.js";
 
 // With the focus list showing (t3-focus), an agent settled there isn't news: its done is left out.
 // One that works or gets stuck is unsettled there, so only done needs leaving out.
@@ -77,9 +78,13 @@ export default class Tabs extends View {
     if (!a) return div().id("agent-bar").flex_1().px(8).text_size(13).text_color(t.dim).child("No agent");
     const p = a.program;
     const news = a.status !== "done" || live.some(x => x.address === a.address);
+    const quota = tabWarning(shared("onyx-quota.alerts"), [a]);
+    const quotaTone = { warn: t.ansi3, crit: t.blocked, out: t.ansi1 };
     return h_flex().id("agent-bar").flex_1().min_w(0).h(28).px(8).gap(8).items_center().text_size(13)
       .when(Boolean(p?.icon), el => el.child(p.tint ? svg(p.icon).size(14).text_color(t.muted) : image(p.icon).size(14)))
       .child(div().flex_none().max_w(320).truncate().text_color(t.foreground).child(title(a)))
+      .when(Boolean(quota), el => el.child(div().id("agent-quota").size(14).flex_none().flex().items_center().justify_center()
+        .tooltip(quota.text).accessibility_label(quota.text).child(div().size(6).rounded_full().bg(quotaTone[quota.level]))))
       .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(a.space_name ?? ""))
       .when(["working", "blocked", "done"].includes(a.status) && news, el => el.child(mark(t, a.status)));
   }
@@ -93,6 +98,9 @@ export default class Tabs extends View {
     const active = shown.findIndex(c => c.active);
     if (shown[active]?.id !== this.selected) { this.selected = shown[active]?.id; if (active >= 0) this.scroll.scroll_to_item(active); }
     const ps = panes(), title = namer();
+    // Quota warnings (onyx-quota): amber from 80 % used, stronger from 95 %, red once used up.
+    const quotaAlerts = shared("onyx-quota.alerts"), everyAgent = quotaAlerts ? agents() : [];
+    const quotaTone = { warn: t.ansi3, crit: t.blocked, out: t.ansi1 };
     // The agent view keeps the keyboard on its agent, so a split or new tab would land unseen.
     // A new shell or mod pane in this space brings the tabs back, focused; a new agent's (often an agent
     // spawning one) doesn't take the view, the lists show it. Focus moved by keys follows the same split.
@@ -121,6 +129,7 @@ export default class Tabs extends View {
       const lead = mine.find(p => p.status != null) ?? mine.find(p => p.focused) ?? mine[0];
       const program = lead?.program;
       const name = c.named ? c.name : lead ? title(lead) : "Terminal";
+      const quota = quotaAlerts ? tabWarning(quotaAlerts, everyAgent.filter(a => a.tab === c.id)) : null;
       return h_flex().id(`tab-${c.id}`).h(28).px(8).gap(8).rounded(6).items_center().flex_none().text_size(13)
         .bg(c.active ? t.selected : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .when(!c.active, el => el.hover(s => s.bg(t.hover)))
@@ -133,6 +142,9 @@ export default class Tabs extends View {
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
         .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
+        .when(Boolean(quota), el => el.child(div().id(`quota-${c.id}`).size(14).flex_none().flex().items_center().justify_center()
+          .tooltip(quota.text).accessibility_label(quota.text)
+          .child(div().size(6).rounded_full().bg(quotaTone[quota.level]))))
         .when(Boolean(c.working_since), el => el.child(div().flex_none().text_size(11.5).text_color(t.working).child(elapsed(c.working_since))))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked", el => el.child(blockedMark(t)))

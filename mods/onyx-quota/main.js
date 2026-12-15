@@ -8,6 +8,8 @@
 //
 // Only the strip polls (every 2 min, one quota-axi call for all providers); popups read the
 // shared snapshot it writes. Colours always follow % used: amber from 80 %, red from 95 %.
+// It also publishes ALERTS (providers past 80 % / 95 %, which agents use them, and providers with
+// room to spare) for onyx-tabs to mark the agent tabs running on them.
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, v_flex } from "gpui-base";
 import { exec, theme, props, shared, setShared, openOverlay, closeOverlay, nextCommand } from "herdr";
@@ -15,15 +17,19 @@ import { exec, theme, props, shared, setShared, openOverlay, closeOverlay, nextC
 const DATA = "onyx-quota.data";  // { [id]: { windows: [{ name, short, used, reset }], error, keychain, missing } }
 const ON = "onyx-quota.on";      // provider ids shown in the strip
 const MODE = "onyx-quota.mode";  // "used" | "left"
+const ALERTS = "onyx-quota.alerts"; // see alerts() — onyx-tabs reads it
 const EVERY = 120000;
+export const WARN = 80, CRIT = 95;
 
-// id -> name, Herdr's icon (icons/<file>.svg), tint (one-colour glyph drawn in the text colour).
+// id -> name, Herdr's icon (icons/<file>.svg), tint (one-colour glyph drawn in the text colour),
+// and the agents that spend it: Herdr program keys / OSC 7501 app names (`agents()[i].program.key`, `.app`).
 export const PROVIDERS = [
-  ["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["cursor", "Cursor", "cursor", true],
-  ["copilot", "Copilot", "copilot", true], ["agy", "Antigravity", "antigravity"], ["grok", "Grok", "grok", true],
-  ["kimi", "Kimi", "kimi"], ["opencode-go", "OpenCode", "opencode", true], ["zai", "Z.AI"], ["deepseek", "DeepSeek"],
-  ["minimax", "MiniMax"], ["openrouter", "OpenRouter"],
-].map(([id, name, icon, tint]) => ({ id, name, icon, tint: Boolean(tint) }));
+  ["claude", "Claude", "claude", false, ["claude", "claude-code"]], ["codex", "Codex", "codex", false, ["codex"]],
+  ["cursor", "Cursor", "cursor", true, ["cursor", "cursor-agent"]], ["copilot", "Copilot", "copilot", true, ["copilot", "github-copilot"]],
+  ["agy", "Antigravity", "antigravity", false, ["antigravity", "agy"]], ["grok", "Grok", "grok", true, ["grok"]],
+  ["kimi", "Kimi", "kimi", false, ["kimi"]], ["opencode-go", "OpenCode", "opencode", true, ["opencode"]], ["zai", "Z.AI"],
+  ["deepseek", "DeepSeek"], ["minimax", "MiniMax"], ["openrouter", "OpenRouter"],
+].map(([id, name, icon, tint, agents]) => ({ id, name, icon, tint: Boolean(tint), agents: agents ?? [] }));
 const byId = Object.fromEntries(PROVIDERS.map(p => [p.id, p]));
 
 // "five_hour" -> "5h", "Gemini weekly" -> "Gem wk": labels short enough for a tooltip line.
@@ -51,6 +57,25 @@ export function parse(json) {
 }
 
 const tightest = (e) => (e?.windows ?? []).reduce((a, w) => (!a || w.used > a.used ? w : a), null);
+
+// The quota snapshot and the providers shown -> what agent tabs warn about:
+//   { at, providers: { [id]: { name, agents, used, window, reset, level: "warn" | "crit" | "out" } },
+//     spare: [{ id, name, agents, left }] }   spare: shown, readable, under WARN, most left first.
+export function alerts(data, on, now = Date.now()) {
+  const providers = {}, spare = [];
+  for (const id of on ?? []) {
+    // A window whose reset has passed is stale until the next read: it doesn't warn.
+    const p = byId[id], e = data?.[id], top = tightest({ windows: (e?.windows ?? []).filter(w => !w.reset || w.reset > now) });
+    if (!p || !top || e.error) continue;
+    if (top.used >= WARN) {
+      providers[id] = { name: p.name, agents: p.agents, used: top.used, window: top.name, reset: top.reset,
+        level: top.used >= 100 ? "out" : top.used >= CRIT ? "crit" : "warn" };
+    } else spare.push({ id, name: p.name, agents: p.agents, left: Math.round(100 - top.used) });
+  }
+  spare.sort((a, b) => b.left - a.left);
+  return { at: now, providers, spare };
+}
+
 const pct = (n) => (n > 0 && n < 1 ? "<1%" : n > 99 && n < 100 ? ">99%" : `${Math.round(n)}%`);
 const left = () => shared(MODE) === "left";
 const shown = (used) => (left() ? 100 - used : used);
@@ -122,6 +147,7 @@ export default class OnyxQuota extends View {
         setShared(DATA, { ...(shared(DATA) ?? {}), ...got });
         if (!shared(ON)) setShared(ON, PROVIDERS.filter(p => got[p.id] && !got[p.id].missing).map(p => p.id));
       }
+      setShared(ALERTS, alerts(shared(DATA), shared(ON)));
       this.busy = false;
       cx.notify();
     });
@@ -209,6 +235,7 @@ export default class OnyxQuota extends View {
         .on_click((_e, cx) => {
           const next = v ? on.filter(x => x !== p.id) : [...on, p.id];
           setShared(ON, PROVIDERS.map(x => x.id).filter(x => next.includes(x)));
+          setShared(ALERTS, alerts(shared(DATA), shared(ON))); // a hidden provider stops warning at once
           if (!v) this.refresh(cx);
           cx.notify();
         });
