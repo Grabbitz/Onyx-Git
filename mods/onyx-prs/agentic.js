@@ -13,16 +13,20 @@ export function actionsIds(url) {
   return m ? { run: m[1], job: m[2] ?? null } : null;
 }
 
-// `gh run view --log-failed` -> its last `max` lines, without the "job<TAB>step<TAB>" prefix,
-// the timestamps and colour codes.
+// `gh run view --log-failed` -> up to `max` lines ending at the last `##[error]` (the post-job cleanup
+// after it is noise), else its last `max` lines; without the "job<TAB>step<TAB>" prefix, timestamps,
+// colour codes (real ESC or GitHub's literal "^[") and runner bookkeeping lines.
 export function tailLog(text, max = LOG_LINES) {
-  const lines = String(text ?? "").replace(/\x1b\[[0-9;]*m/g, "").split("\n").map((l) => {
+  const lines = String(text ?? "").replace(/(?:\x1b|\^\[)\[[0-9;]*m/g, "").split("\n").map((l) => {
     const parts = l.split("\t");
     const body = parts.length >= 3 ? parts.slice(2).join("\t") : l;
     return body.replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z ?/, "").replace(/\r$/, "");
-  });
-  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-  return (lines.length > max ? ["…", ...lines.slice(-max)] : lines).join("\n");
+  }).filter((l) => !/^##\[(endgroup|start-action|end-action)\b/.test(l));
+  let end = lines.length;
+  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].includes("##[error]")) { end = i + 1; break; }
+  while (end && !lines[end - 1].trim()) end--;
+  const start = Math.max(0, end - max);
+  return [...(start > 0 ? ["…"] : []), ...lines.slice(start, end)].join("\n");
 }
 
 // The review-threads query -> unresolved threads ({ path, line, outdated, comments: [{ who, body, url }] })

@@ -143,6 +143,10 @@ assert.equal(actionsIds("https://ci.example.com/build/9"), null);
 const log = Array.from({ length: 100 }, (_v, i) => `test\tRun tests\t2026-01-01T00:00:0${i % 10}.1234567Z \x1b[31mline ${i}\x1b[0m`).join("\n") + "\n\n";
 const tail = tailLog(log, 5).split("\n");
 assert.deepStrictEqual(tail, ["…", "line 95", "line 96", "line 97", "line 98", "line 99"]);   // prefix, timestamp, colour gone
+// Real Actions logs: end at the last ##[error], drop the cleanup after it, GitHub's literal "^[" colour codes and bookkeeping.
+const real = ["j\ts\t##[group]Run make", "j\ts\t^[[36;1mmake^[[0m", "j\ts\t##[endgroup]", "j\ts\tError: failed to fetch remote image",
+  "j\ts\t##[error]Process completed with exit code 1.", "j\ts\tPost job cleanup.", "j\ts\t##[end-action id=x]", "j\ts\tRemoving credentials"].join("\n");
+assert.deepStrictEqual(tailLog(real, 3).split("\n"), ["…", "make", "Error: failed to fetch remote image", "##[error]Process completed with exit code 1."]);
 const pr = { repo: "o/r", number: 7, title: "Fix it", url: "https://github.com/o/r/pull/7" };
 const det = { head: "feat", base: "main" };
 const ci = ciPrompt(pr, det, [{ name: "test", url: "u1", workflow: "CI", log: "boom" }, { name: "lint", url: "u2", why: "not a GitHub Actions job" }], 3);
