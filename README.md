@@ -19,7 +19,11 @@ A git-first layout for the [Herdr](https://herdr.dev) desktop app: your coding a
 - **Tabs with timers and quota.** A tab whose agent is working shows how long it has been at it. When the provider that tab's agent runs on passes 80 % of its quota (amber), 95 % (stronger) or runs out (red), a small dot appears; hover it for the window, its reset and the providers that still have room.
 - **Onyx theme.** A deep blue-black dark theme aligned with Herdr's quiet chrome: amber for attention / needs-you, green for ok, red only for failure (light mode falls back to Herdr's Paper).
 
-![The Pull requests page](preview-prs.png)
+![The Pull requests page: review requests first, a failing check offers Fix CI, Address reviews and In worktree next to Check out](preview-prs.png)
+
+![The Code tab: the PR's diff in-app with line numbers, folding and Send to agent](preview-prs-code.png)
+
+Both screenshots use made-up demo pull requests.
 
 A clickable HTML mock of the polish lives at [`preview/prs-polish.html`](preview/prs-polish.html).
 
