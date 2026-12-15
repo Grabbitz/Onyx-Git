@@ -38,6 +38,10 @@ The installer copies the layout, theme and mods into `~/.config/herdr-app` (or `
 
 **Keychain (macOS):** Claude Code, Cursor and Copilot keep their sign-in in the Keychain. Click the provider in the quota overview → **Allow Keychain** → *Always Allow*, once.
 
+**Worktrees:** worktree spaces and **In worktree** checkouts go where Herdr's own New worktree dialog puts them: `<worktrees.directory>/<repo>/<branch>` (PR checkouts as `pr-<number>`), default `~/.herdr/worktrees`. Change it in `~/.config/herdr-app/settings.json`: `"worktrees": { "directory": "~/Developer/worktrees" }`.
+
+**Update:** `git pull && ./install.sh`. Herdr reloads the mods while it runs.
+
 ## Keys
 
 | Key | Does |
@@ -53,6 +57,17 @@ The installer copies the layout, theme and mods into `~/.config/herdr-app` (or `
 - `onyx-prs`: `gh api graphql` (your PR lists, every minute while the page is open), `gh pr view` / `gh pr diff` for the one you pick, `gh pr checkout` when you press Check out (in a new `git worktree add` for In worktree), `gh auth status` / `gh auth switch` for the account button, `gh run view --log-failed` for Fix CI and one `gh api graphql` for Address reviews. Nothing else leaves your machine.
 - `onyx-quota`: `quota-axi --json` every 2 minutes (one call for all providers). quota-axi reads each agent's local sign-in and asks that provider's own usage endpoint; nothing goes anywhere else. It finds `node` and `quota-axi` through your login shell once.
 - The fetched panels run what their READMEs say (`gh`, `git`, a local Node helper for Insights).
+
+## Develop
+
+Pure logic lives in plain modules next to each mod's `main.js` (`onyx-prs/diff.js`, `agentic.js`, `accounts.js`, `worktree.js`; `onyx-spaces/worktrees.js`; `onyx-tabs/quota.js`) and is tested without Herdr:
+
+```sh
+for t in tests/*.test.mjs; do node "$t"; done
+for m in mods/onyx-*; do herdr-app check "$m"; done
+```
+
+`herdr-app check` only draws a mod's first view (not virtual-list rows, popups or later states), so also try changes in the app. It writes `gpui-kit.d.ts` / `jsconfig.json` into the mod folder; don't commit those.
 
 ## Credits
 
