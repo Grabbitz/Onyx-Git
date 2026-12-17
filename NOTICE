@@ -10,6 +10,8 @@ This repository includes or derives from:
   buttons; per-tab working timer; branch always shown with an icon in the spaces list.
 - herdr-t3 itself starts from Herdr App's shipped mods and layout (Apache-2.0).
 - mods/onyx-status/branch.svg — Herdr App's shipped workspace-chrome icon (Apache-2.0).
+- patches/git-changes/history.patch — changes to herdr-git-changes by aBER (MIT), whose history.js
+  adapts herdr-git-graph by Rabeeh T A (MIT).
 
 Not included, fetched by install.sh from their authors' repositories at install time:
 issues (jankeesvw/herdr-issues),
