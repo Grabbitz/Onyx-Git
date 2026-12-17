@@ -9,6 +9,7 @@ A git-first layout for the [Herdr](https://herdr.dev) desktop app: your coding a
 - **Spaces with their branch.** Every space shows its branch with a branch icon, `main` included, plus ahead/behind.
 - **One quiet toolbar.** Icon-only buttons, names on hover, in three groups: tabs (agent view, new) │ Files, Changes, Pull requests, Issues │ Insights.
 - **Side panel.** Files, a Zed-style git panel (stage, commit, stash, push, commit graph) and the repo's GitHub issues. Hidden until you open one.
+- **History you can skim.** Commits sit under Today, Yesterday, Last 7 days and months; `fix` / `feat` step back so the words lead, merges read `Merge #38 branch-name`, and branches and tags get their own line instead of squeezing the subject. Hover a commit for its full message, author and hash.
 - **Pull requests page, T3-style.** The toolbar's PR button swaps the work area for your pull requests and shows an **amber badge** when reviews are waiting. Lists are **Review requested → Assigned → Authored** (deduped), with failing checks floated up. Searchable (`label:bug` works), with Sort, Filters (state, hide drafts) and a scope switch (all repos / the focused folder's repo). Pick one for Summary / Timeline / Code. Actions: **Check out** (solid primary; switches to a matching space when needed), **In worktree** (checks the PR out in its own git worktree and opens it as a space, so uncommitted work in your main space stays put), Open on GitHub, Copy URL, Approve / Comment / Request changes, and **Ask agent** (starts a review tab or copies the prompt). Selected rows use raised + hairline; empty/loading states teach instead of saying nothing. Click a tab, or the button again, to go back.
 - **gh accounts.** The header's account button lists every account from `gh auth status`: click one to make it `gh`'s active account (the lists reload as that account), or add one with `gh auth login`. Bind a repo to the active account (for the focused folder's repo or the picked PR's): when `gh` is on another account, that repo's Approve / Comment / Request changes wait, an amber note names the right account, and one click switches. Bindings stay on this machine.
 - **Agents fix what the PR needs.** **Fix CI · n** (shown when checks fail) reads the failing GitHub Actions jobs' failed-step logs (`gh run view --log-failed`) and **Address reviews** (shown once someone has reviewed) reads the unresolved review threads; each starts an agent tab with a structured prompt in the PR's space (its worktree first) — the agent working there, else your first installed one — or copies the prompt when no agent can start.
@@ -45,6 +46,8 @@ The installer copies the layout, theme and mods into `~/.config/herdr-app` (or `
 **Worktrees:** worktree spaces and **In worktree** checkouts go where Herdr's own New worktree dialog puts them: `<worktrees.directory>/<repo>/<branch>` (PR checkouts as `pr-<number>`), default `~/.herdr/worktrees`. Change it in `~/.config/herdr-app/settings.json`: `"worktrees": { "directory": "~/Developer/worktrees" }`.
 
 **Update:** `git pull && ./install.sh`. Herdr reloads the mods while it runs.
+
+**History look on an existing install:** the installer never touches a `git-changes` you already have. To get the new History, move `~/.config/herdr-app/mods/git-changes` away and run `./install.sh` again.
 
 ## Keys
 

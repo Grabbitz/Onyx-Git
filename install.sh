@@ -37,7 +37,14 @@ if [ "$DEPS" = 1 ]; then
   fetch() { git clone -q --depth 1 "https://github.com/$1" "$TMP/$(basename "$1")"; }
   echo "Panels from their authors' repos:"
   fetch jankeesvw/herdr-issues && copy_dir "$TMP/herdr-issues/mods/issues" issues no || true
-  fetch aBER0724/herdr-git-changes && copy_dir "$TMP/herdr-git-changes/mods/git-changes" git-changes no || true
+  # A fresh git-changes gets Onyx-Git's History look; if its author changed those lines, it stays as theirs.
+  if fetch aBER0724/herdr-git-changes && copy_dir "$TMP/herdr-git-changes/mods/git-changes" git-changes no; then
+    P="$SRC/patches/git-changes"; D="$HOME_DIR/mods/git-changes"
+    if patch -d "$D" -p1 -f --dry-run < "$P/history.patch" >/dev/null 2>&1; then
+      patch -d "$D" -p1 -f -s < "$P/history.patch"; cp "$P/timeline.js" "$D/"; rm -f "$D/"*.orig
+      say "patch  mods/git-changes (History)"
+    else say "skip   History look (git-changes has changed; using it as is)"; fi
+  fi
   fetch GaganSD/coding-agent-toolkit && copy_dir "$TMP/coding-agent-toolkit/herdr-insights/mods/insights" insights no || true
   # herdr-github installs as "gh-prs": the name "github" is often taken.
   if fetch mrolafsson/herdr-github && copy_dir "$TMP/herdr-github/app/mods/github" gh-prs no; then
