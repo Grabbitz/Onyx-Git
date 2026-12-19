@@ -7,7 +7,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, TextView, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, spaces, panes, focused, layout, theme, shared, setShared, run, agents, knownAgents, window, readTextFile, appHome, home } from "herdr";
-import { parseDiff, splitDiff, visibleRows, langOf, tokens } from "./diff.js";
+import { parseDiff, splitDiff, visibleRows, diffOutdated, carryFiles, langOf, tokens } from "./diff.js";
 import { THREADS_QUERY, actionsIds, tailLog, parseThreads, askPrompt, ciPrompt, reviewPrompt, diffPrompt } from "./agentic.js";
 import { parseAccounts, activeLogin, boundMismatch, bindRepo } from "./accounts.js";
 import { worktreeRoot, repoName, prWorktreePath } from "./worktree.js";
@@ -18,7 +18,7 @@ const LIST_QUERY = `query($a:String!,$r:String!,$m:String!){a:search(query:$a,ty
   ` r:search(query:$r,type:ISSUE,first:35){issueCount nodes{...on PullRequest{${FIELDS}}}}` +
   ` m:search(query:$m,type:ISSUE,first:35){issueCount nodes{...on PullRequest{${FIELDS}}}}}`;
 const VIEW_FIELDS = "number,title,body,state,isDraft,author,headRefName,baseRefName,additions,deletions,changedFiles,files," +
-  "reviewRequests,latestReviews,labels,comments,reviews,commits,statusCheckRollup,updatedAt,mergedAt,url";
+  "reviewRequests,latestReviews,labels,comments,reviews,commits,statusCheckRollup,updatedAt,mergedAt,url,headRefOid";
 const STATES = { open: "is:open", merged: "is:merged", closed: "is:closed", any: "" };
 const SORTS = [["updated", "Recently updated"], ["created", "Newest"], ["size", "Largest change"]];
 const BADGE = "onyx-prs.badge"; // { review, login, at } — toolbar reads this
@@ -91,7 +91,17 @@ export function parseDetail(json) {
     labels: (d.labels ?? []).map((l) => ({ name: l.name, color: l.color })),
     checks: (d.statusCheckRollup ?? []).map((c) => ({ name: c.name ?? c.context, url: c.detailsUrl ?? c.targetUrl, workflow: c.workflowName || null, outcome: outcome(c) })),
     timeline, paths,
+    rev: d.headRefOid ? `${d.headRefOid}:${d.baseRefName}` : null, // what the diff is of: a push or a new base changes it
   };
+}
+
+// `gh` arguments for a review, or null when a comment / change request has no text: nothing is ever
+// posted in your name that you didn't type.
+export function reviewArgs(pr, kind, body) {
+  const args = ["pr", "review", String(pr.number), "-R", pr.repo];
+  if (kind === "approve") return [...args, "--approve"];
+  const text = String(body ?? "").trim();
+  return text ? [...args, kind === "changes" ? "--request-changes" : "--comment", "-b", text] : null;
 }
 
 // A failed exec -> the line worth showing.
@@ -120,7 +130,7 @@ export function findListed(data, key) {
   return null;
 }
 
-// keep refreshes the open row. leave is a quiet reload that must not touch the pane.
+// keep refreshes the open row. leave is a quiet reload that must not swap or close the open PR.
 // pick and clear run only when an explicit reload's open PR is gone from the buckets.
 export function openAfterLoad(quiet, selectedKey, data, firstKey) {
   if (findListed(data, selectedKey)) return { op: "keep", key: selectedKey };
@@ -178,7 +188,10 @@ export default class Prs extends View {
     this.accounts = []; // gh auth status: [{ host, login, active, ok }]
     this.bindings = this.readBindings(); // repo -> the gh account its reviews must use
     this.menuRepos = []; // repos the accounts menu offers to bind (focused folder's, picked PR's)
-    this.busy = {}; // action -> true while it runs (ci, reviews, worktree, switch)
+    this.busy = {}; // action -> true while it runs (ci, reviews, worktree, switch); review: the kind being sent
+    this.composeEmpty = true; // Send waits for text
+    this.detailReq = 0; this.diffReq = 0; // the newest read wins
+    this.detailStale = false; // the list reloaded while the page was hidden; the open PR didn't
     this.repoCache = {}; // cwd -> nameWithOwner
     this.detailCache = {}; // pr.key -> detail (session only; avoids re-waiting on re-pick)
     this.queuedLoad = null; // coalesce refreshes while a fetch is in flight
@@ -188,6 +201,7 @@ export default class Prs extends View {
     this.input = InputState.new({ placeholder: "Search pull requests, or label:bug" });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); cx.notify(); });
     this.composeInput = InputState.new({ placeholder: "Write a short review note…" });
+    this.composeInput.on("change", (_e, cx) => { this.composeEmpty = !this.composeInput.value().trim(); cx.notify(); });
     const cached = this.readListCache();
     if (cached) {
       this.data = cached.data;
@@ -384,6 +398,12 @@ export default class Prs extends View {
         if (choice.op === "keep") this.sel = this.findPr(choice.key);
         else if (choice.op === "pick" && first) this.pick(first, cx);
         else if (choice.op === "clear") { this.sel = null; this.detail = null; }
+        // The open PR's checks, reviews and diff follow the list (also once it left the list, e.g. after you approved it).
+        if (this.sel && (choice.op === "keep" || choice.op === "leave")) {
+          const open = this.sel;
+          if (!opts.quiet || this.shown()) cx.spawn((cx) => this.readDetail(open, cx, !opts.quiet));
+          else this.detailStale = true;
+        }
         this.writeListCache();
       } catch (e) {
         if (!opts.quiet || !this.data) this.err = `${e?.message ?? e}${/auth|login|token/i.test(String(e?.message)) ? " — run `gh auth login`" : ""}`;
@@ -415,30 +435,59 @@ export default class Prs extends View {
   }
 
   pick(pr, cx) {
-    this.sel = pr; this.tab = "summary"; this.diff = null; this.compose = null;
+    this.sel = pr; this.tab = "summary"; this.diff = null; this.diffReq++; this.compose = null;
     this.codeFile = null; this.collapsed = new Set(); this.dscroll = VirtualListScrollHandle.new();
     const cached = this.detailCache[pr.key];
     this.detail = cached || null; // show last detail instantly when re-opening the same PR
     this.writeListCache();
     cx.notify();
-    cx.spawn(async (cx) => {
-      const r = await gh(["pr", "view", String(pr.number), "-R", pr.repo, "--json", VIEW_FIELDS]);
-      if (this.sel?.key !== pr.key) return;
-      this.detail = r.code !== 0 ? { error: why(r) } : parseDetail(r.stdout);
-      if (r.code === 0) this.rememberDetail(pr.key, this.detail);
-      cx.notify();
-    });
+    cx.spawn((cx) => this.readDetail(pr, cx, true));
+  }
+
+  // Reads a PR's detail and, while it is the open one, shows it: tab, folds and a half-written note stay.
+  // A failed read keeps the last good detail (`loud`: and says so). Returns the detail, or { error }.
+  async readDetail(pr, cx, loud = false) {
+    const req = ++this.detailReq;
+    this.detailStale = false;
+    const r = await gh(["pr", "view", String(pr.number), "-R", pr.repo, "--json", VIEW_FIELDS]);
+    const got = r.code === 0 ? parseDetail(r.stdout) : { error: why(r) };
+    if (this.sel?.key !== pr.key || req !== this.detailReq) return got;
+    if (!got.error) {
+      this.detail = got;
+      this.rememberDetail(pr.key, got);
+      if (diffOutdated(this.diff, got.rev)) {
+        if (this.tab === "code") this.loadDiff(cx);
+        else this.diff.stale = true; // read again when the Code tab opens
+      }
+    } else if (!this.detail || this.detail.error) this.detail = got;
+    else if (loud) this.say(`Couldn't refresh #${pr.number}: ${got.error}`, cx, true);
+    cx.notify();
+    return got;
   }
 
   setTab(tab, cx) {
     this.tab = tab; cx.notify();
-    const pr = this.sel;
-    if (tab !== "code" || this.diff || !pr) return;
-    this.diff = { loading: true };
+    if (tab !== "code" || !this.sel || (this.diff && !this.diff.stale && !this.diff.error)) return;
+    this.loadDiff(cx);
+  }
+
+  // Reads the open PR's diff. After a push the old one stays on screen until the new one is in.
+  loadDiff(cx) {
+    const pr = this.sel, req = ++this.diffReq, rev = this.detail?.rev ?? null;
+    this.diff = this.diff?.files ? { ...this.diff, stale: true, rev } : { loading: true, rev };
+    cx.notify();
     cx.spawn(async (cx) => {
       const r = await gh(["pr", "diff", String(pr.number), "-R", pr.repo, "--color", "never"]);
-      if (this.sel?.key !== pr.key) return;
-      this.diff = r.code === 0 ? { rows: parseDiff(r.stdout), files: splitDiff(r.stdout), raw: r.stdout } : { error: why(r) };
+      if (this.sel?.key !== pr.key || req !== this.diffReq) return;
+      const at = rev ?? this.detail?.rev ?? null; // opened before the detail came in
+      if (r.code !== 0) this.diff = { error: why(r), rev: at };
+      else {
+        const files = splitDiff(r.stdout);
+        const kept = carryFiles(this.diff?.files, files, this.codeFile, this.collapsed);
+        this.codeFile = kept.picked; this.collapsed = kept.collapsed;
+        // Pushed to while this was loading behind another tab: read again when the Code tab opens.
+        this.diff = { rows: parseDiff(r.stdout), files, raw: r.stdout, rev: at, stale: diffOutdated({ rev: at }, this.detail?.rev) };
+      }
       cx.notify();
     });
   }
@@ -529,31 +578,39 @@ export default class Prs extends View {
     // kind: "approve" | "comment" | "changes"
     const want = this.mismatch(this.sel);
     if (want) return this.say(`${this.sel.repo} is bound to ${want}: switch accounts first.`, cx, true);
+    if (this.busy.review) return this.say("Still sending the last review…", cx);
     if (kind === "approve") return cx.spawn((cx) => this.doReview("approve", "", cx));
-    this.compose = kind; this.composeInput.set_value(""); cx.notify();
+    this.compose = kind; this.composeInput.set_value(""); this.composeEmpty = true; cx.notify();
   }
 
   async doReview(kind, body, cx) {
     const pr = this.sel;
-    if (!pr) return;
+    if (!pr || this.busy.review) return; // one at a time: a second click would post it twice
     const want = this.mismatch(pr);
     if (want) return this.say(`${pr.repo} is bound to ${want}: switch accounts first.`, cx, true);
-    const args = ["pr", "review", String(pr.number), "-R", pr.repo];
-    if (kind === "approve") args.push("--approve");
-    else if (kind === "changes") args.push("--request-changes", "-b", body || "Please address the notes above.");
-    else args.push("--comment", "-b", body || "Looking good overall.");
+    const args = reviewArgs(pr, kind, body);
+    if (!args) return this.say("Write a note first.", cx, true);
+    this.busy.review = kind;
+    cx.notify();
     const r = await gh(args);
+    this.busy.review = null;
     if (r.code === 0) {
-      this.compose = null;
       this.say(kind === "approve" ? `Approved #${pr.number}` : kind === "changes" ? `Requested changes on #${pr.number}` : `Commented on #${pr.number}`, cx);
-      this.pick(pr, cx);
+      if (this.sel?.key === pr.key) this.pick(this.sel, cx); // closes the note, shows the review
+      else delete this.detailCache[pr.key]; // you moved on: leave that PR open
     } else this.say(why(r), cx, true);
   }
 
   // Starts `prompt` as a new agent tab in the PR's space (its worktree first): the agent working there,
   // else the first installed one. No agent to start: the prompt goes to the clipboard.
-  async launchAgent(pr, prompt, name, cx) {
+  // inRepo: the prompt commits and pushes, so it only ever starts in a space of the PR's repo. Read-only
+  // reviews work through `gh` and may start in the focused space instead.
+  async launchAgent(pr, prompt, name, cx, inRepo = false) {
     const hit = await this.findSpaceForRepo(pr.repo, this.detail?.head);
+    if (inRepo && !hit) {
+      cx.write_to_clipboard(prompt);
+      return this.say(`No space is ${pr.repo}: prompt copied. Open the repo as a space, then paste it into an agent there.`, cx, true);
+    }
     const spaceId = hit?.id ?? focused()?.space ?? spaces().find((s) => s.active)?.id;
     const space = spaces().find((s) => s.id === spaceId);
     const cwd = hit?.cwd ?? (focused()?.space === spaceId ? focused()?.cwd : null) ?? space?.folder;
@@ -566,7 +623,7 @@ export default class Prs extends View {
     } catch { /* no agent list: copy instead */ }
     if (!argv || !spaceId) {
       cx.write_to_clipboard(prompt);
-      const a = agents().find((x) => x.space === spaceId) ?? agents()[0];
+      const a = agents().find((x) => x.space === spaceId) ?? (inRepo ? null : agents()[0]);
       if (a) run("agent.focus", { terminal: a.address });
       return this.say(`${name}: prompt copied — paste it into an agent.`, cx);
     }
@@ -589,14 +646,16 @@ export default class Prs extends View {
     cx.spawn(async (cx) => {
       try {
         const out = await work(pr, d, cx);
-        if (out && this.sel?.key === pr.key) await this.launchAgent(pr, out.prompt, out.name, cx);
+        if (out && this.sel?.key === pr.key) await this.launchAgent(pr, out.prompt, out.name, cx, true);
       } finally { this.busy[kind] = false; cx.notify(); }
     });
   }
 
   // Fix CI: the failing jobs' failed-step logs (GitHub Actions; other CI by link) in one prompt.
   fixCI(cx) {
-    this.agentAction("ci", cx, async (pr, d, cx) => {
+    this.agentAction("ci", cx, async (pr, _shown, cx) => {
+      const d = await this.readDetail(pr, cx); // the checks as they are now, not as last drawn
+      if (d.error) { this.say(d.error, cx, true); return null; }
       const failing = d.checks.filter((c) => c.outcome === "fail");
       if (!failing.length) { this.say("No failing checks.", cx); return null; }
       this.say(`Reading the logs of ${failing.length} failing check${failing.length === 1 ? "" : "s"}…`, cx);
@@ -626,6 +685,7 @@ export default class Prs extends View {
   sendDiff(file, cx) {
     const pr = this.sel, x = this.diff;
     if (!pr || !x?.raw) return;
+    if (x.stale) return this.say("The pull request changed: reading the new diff, send again in a moment.", cx);
     const piece = file == null ? null : x.files[file];
     const prompt = diffPrompt(pr, piece?.path ?? null, piece?.text ?? x.raw);
     cx.spawn((cx) => this.launchAgent(pr, prompt, piece ? `Diff ${piece.path.split("/").pop()}` : `Diff #${pr.number}`, cx));
@@ -646,10 +706,11 @@ export default class Prs extends View {
       .when(extra != null, (el) => el.child(extra));
   }
 
-  primaryButton(t, id, label, action) {
+  primaryButton(t, id, label, action, off = false) {
     return h_flex().id(id).h(28).px(12).gap(6).items_center().flex_none().rounded(7)
       .bg(t.solid ?? t.foreground).text_size(12.5).font_semibold().text_color(t.solid_foreground ?? t.background)
-      .cursor_pointer().hover((s) => s.opacity(0.92)).on_click(action).child(label);
+      .when(off, (el) => el.opacity(0.45))
+      .when(!off, (el) => el.cursor_pointer().hover((s) => s.opacity(0.92)).on_click(action)).child(label);
   }
 
   ghostButton(t, id, label, action, icon) {
@@ -796,10 +857,10 @@ export default class Prs extends View {
       .child(h_flex().h(34).px(10).gap(8).items_center().rounded(8).border_1().border_color(t.border).bg(t.input ?? t.background)
         .child(Input.new(this.composeInput).flex_1().h_full().text_size(13).text_color(t.foreground)))
       .child(h_flex().gap(8).items_center()
-        .child(this.primaryButton(t, "compose-send", "Send", (_e, cx) => {
+        .child(this.primaryButton(t, "compose-send", this.busy.review ? "Sending…" : "Send", (_e, cx) => {
           const body = this.composeInput.value().trim();
           cx.spawn((cx) => this.doReview(this.compose, body, cx));
-        }))
+        }, this.composeEmpty || Boolean(this.busy.review)))
         .child(this.ghostButton(t, "compose-cancel", "Cancel", (_e, cx) => { this.compose = null; cx.notify(); })));
   }
 
@@ -872,7 +933,7 @@ export default class Prs extends View {
         .child(this.ghostButton(t, "open-gh", "Open on GitHub", (_e, cx) => cx.open_url(pr.url)))
         .child(this.ghostButton(t, "copy-url", "Copy URL", (_e, cx) => { cx.write_to_clipboard(pr.url); this.say("Copied URL", cx); }))
         .when(open, (el) => el
-          .child(this.ghostButton(t, "approve", "Approve", (_e, cx) => this.reviewAction("approve", cx)))
+          .child(this.ghostButton(t, "approve", this.busy.review === "approve" ? "Approving…" : "Approve", (_e, cx) => this.reviewAction("approve", cx)))
           .child(this.ghostButton(t, "comment", "Comment", (_e, cx) => this.reviewAction("comment", cx)))
           .child(this.ghostButton(t, "changes", "Request changes", (_e, cx) => this.reviewAction("changes", cx))))
         .child(this.ghostButton(t, "ask-agent", "Ask agent", (_e, cx) => this.askAgent(cx)))
@@ -1065,7 +1126,7 @@ export default class Prs extends View {
     // Queue a refresh; the 250 ms timer in init() runs it.
     const on = this.shown();
     // Re-entering the page: refresh quietly when we already have rows to show.
-    if (on && !this.wasShown && Date.now() - this.loadedAt > 12000) this.pendingLoad = { quiet: Boolean(this.data) };
+    if (on && !this.wasShown && (this.detailStale || Date.now() - this.loadedAt > 12000)) this.pendingLoad = { quiet: Boolean(this.data) };
     this.wasShown = on;
     const active = window()?.active !== false;
     if (active && !this.wasActive && Date.now() - this.loadedAt > 20000) this.pendingLoad = { quiet: true };
