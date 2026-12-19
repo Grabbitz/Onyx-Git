@@ -64,6 +64,20 @@ export function visibleRows(rows, collapsed) {
   return rows.filter((r) => r.t === "file" || !collapsed.has(r.file));
 }
 
+// Is the diff read at `diff.rev` behind the PR's `rev` now? One still loading without a rev takes the
+// PR's when it arrives; one that never got a rev is read again.
+export function diffOutdated(diff, rev) {
+  if (!diff || !rev || (diff.loading && !diff.rev)) return false;
+  return diff.rev !== rev;
+}
+
+// The picked file and folds (file indexes) carried from an old diff to a new one, matched by path.
+export function carryFiles(before, after, picked, collapsed) {
+  const at = new Map(after.map((f, i) => [f.path, i]));
+  const move = (i) => at.get(before?.[i]?.path) ?? null;
+  return { picked: picked == null ? null : move(picked), collapsed: new Set([...collapsed].map(move).filter((i) => i != null)) };
+}
+
 const C_LIKE = new Set(["js", "mjs", "cjs", "jsx", "ts", "tsx", "go", "rs", "java", "c", "h", "cc", "cpp", "hpp", "cs",
   "swift", "kt", "kts", "scala", "dart", "php", "css", "scss", "less", "zig", "proto", "gradle"]);
 const HASH = new Set(["py", "rb", "sh", "bash", "zsh", "fish", "yml", "yaml", "toml", "pl", "r", "ex", "exs", "nix",

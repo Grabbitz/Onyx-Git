@@ -2,11 +2,11 @@
 // gh accounts and bindings, the agent prompts (Fix CI, Address reviews, Send diff) and PR worktree paths.
 import assert from "assert";
 import { load } from "./load.mjs";
-const { parseList, parseDetail, matches, sortPRs, ago, rollup, findListed, openAfterLoad, why } = load("mods/onyx-prs/main.js",
-  ["parseList", "parseDetail", "matches", "sortPRs", "ago", "rollup", "findListed", "openAfterLoad", "why"],
+const { parseList, parseDetail, matches, sortPRs, ago, rollup, findListed, openAfterLoad, why, reviewArgs } = load("mods/onyx-prs/main.js",
+  ["parseList", "parseDetail", "matches", "sortPRs", "ago", "rollup", "findListed", "openAfterLoad", "why", "reviewArgs"],
   { from: "// ── pure helpers", to: "// ── the view" });
-const { parseDiff, filePaths, splitDiff, visibleRows, langOf, tokens } = load("mods/onyx-prs/diff.js",
-  ["parseDiff", "filePaths", "splitDiff", "visibleRows", "langOf", "tokens"]);
+const { parseDiff, filePaths, splitDiff, visibleRows, diffOutdated, carryFiles, langOf, tokens } = load("mods/onyx-prs/diff.js",
+  ["parseDiff", "filePaths", "splitDiff", "visibleRows", "diffOutdated", "carryFiles", "langOf", "tokens"]);
 const { actionsIds, tailLog, parseThreads, ciPrompt, reviewPrompt, diffPrompt, askPrompt, PROMPT_MAX } = load("mods/onyx-prs/agentic.js",
   ["actionsIds", "tailLog", "parseThreads", "ciPrompt", "reviewPrompt", "diffPrompt", "askPrompt", "PROMPT_MAX"]);
 const { parseAccounts, activeLogin, boundMismatch, bindRepo } = load("mods/onyx-prs/accounts.js",
@@ -116,6 +116,25 @@ assert.deepStrictEqual(openAfterLoad(false, "gone", buckets, null), { op: "clear
 assert.deepStrictEqual(openAfterLoad(false, null, buckets, "o/r#9"), { op: "pick", key: "o/r#9" });
 assert.equal(why({ code: 4, stderr: "warn\nHTTP 404: Not Found\n" }), "HTTP 404: Not Found");
 assert.equal(why({ code: 4, stderr: "" }), "exit 4");
+
+// ── Reviews: a comment or change request without text is never sent.
+const target = { repo: "o/r", number: 7 };
+assert.deepStrictEqual(reviewArgs(target, "approve", ""), ["pr", "review", "7", "-R", "o/r", "--approve"]);
+assert.equal(reviewArgs(target, "comment", " \n"), null);
+assert.equal(reviewArgs(target, "changes", ""), null);
+assert.deepStrictEqual(reviewArgs(target, "comment", " hi ").slice(-3), ["--comment", "-b", "hi"]);
+assert.deepStrictEqual(reviewArgs(target, "changes", "no").slice(-3), ["--request-changes", "-b", "no"]);
+
+// ── A new head or base outdates the diff; the picked file and folds follow their paths.
+assert.equal(parseDetail('{"headRefOid":"abc","baseRefName":"main"}').rev, "abc:main");
+assert.equal(diffOutdated({ rev: "a:main" }, "b:main"), true);
+assert.equal(diffOutdated({ rev: "a:main" }, "a:main"), false);
+assert.equal(diffOutdated({ loading: true, rev: null }, "a:main"), false);
+assert.equal(diffOutdated({ rev: null }, "a:main"), true);
+assert.equal(diffOutdated(null, "a:main"), false);
+const files = (...paths) => paths.map((path) => ({ path }));
+assert.deepStrictEqual(carryFiles(files("a", "b", "c"), files("new", "b", "a"), 1, new Set([0, 2])), { picked: 1, collapsed: new Set([2]) });
+assert.deepStrictEqual(carryFiles(undefined, files("a"), null, new Set()), { picked: null, collapsed: new Set() });
 
 // ── gh accounts: JSON (gh ≥ 2.60) and the older text form; repo bindings.
 const accts = parseAccounts(JSON.stringify({ hosts: { "github.com": [
