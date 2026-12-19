@@ -70,11 +70,13 @@ The installer copies the layout, theme and mods into `~/.config/herdr-app` (or `
 Pure logic lives in plain modules next to each mod's `main.js` (`onyx-prs/diff.js`, `agentic.js`, `accounts.js`, `worktree.js`; `onyx-spaces/worktrees.js`; `onyx-tabs/quota.js`) and is tested without Herdr:
 
 ```sh
-for t in tests/*.test.mjs; do node "$t"; done
+node --test tests/*.test.mjs
 for m in mods/onyx-*; do herdr-app check "$m"; done
 ```
 
 `herdr-app check` only draws a mod's first view (not virtual-list rows, popups or later states), so also try changes in the app. It writes `gpui-kit.d.ts` / `jsconfig.json` into the mod folder; don't commit those.
+
+GitHub Actions runs the tests on Ubuntu and macOS for every pull request and push to `main`, plus ShellCheck on `install.sh`. They include a syntax check of every mod and `install.sh --no-deps` into a throwaway folder. It can't run `herdr-app check`, so run that yourself.
 
 ## Credits
 
