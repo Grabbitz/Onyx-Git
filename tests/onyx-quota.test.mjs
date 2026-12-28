@@ -3,7 +3,7 @@ import fs from "fs";
 import assert from "assert";
 const src = fs.readFileSync(new URL("../mods/onyx-quota/main.js", import.meta.url), "utf8");
 const grab = (n) => { const a = src.indexOf("export function " + n); return src.slice(a, src.indexOf("\n}\n", a) + 2).replace("export ", ""); };
-const { shortName, parse } = new Function(grab("shortName") + grab("parse") + "return { shortName, parse };")();
+const { shortName, parse, parseCredit } = new Function(grab("shortName") + grab("parse(") + grab("parseCredit") + "return { shortName, parse, parseCredit };")();
 
 assert.equal(shortName("five_hour", "session"), "5h");
 assert.equal(shortName("seven_day", "week"), "7d");
@@ -18,6 +18,12 @@ assert.equal(d.cursor.keychain, true);
 assert.equal(d.cursor.windows.length, 0);
 assert.equal(d.kimi.missing, true);
 assert.equal(d.kimi.error, "Not set up");
+
+// parseCredit(): a balance (zero included), or the helper's own error.
+assert.deepEqual(parseCredit({ stdout: '{"balance": 0}' }), { windows: [], balance: 0, free: null, error: null });
+assert.deepEqual(parseCredit({ stdout: '{"balance": 1, "free": {"remaining": 0, "limit": 1000}}' }).free, { remaining: 0, limit: 1000 });
+assert.equal(parseCredit({ stdout: "", stderr: "no key\n" }).error, "no key");
+assert.equal(parseCredit({ stdout: "{}" }).error, "check-openrouter failed");
 
 // alerts(): providers past 80 / 95 / 100 % used, and the rest with room, most left first.
 const { alerts } = new Function(src.slice(src.indexOf("export const WARN"), src.indexOf("const pct")).replace(/export /g, "") + "return { alerts };")();

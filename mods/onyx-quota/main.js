@@ -14,7 +14,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, v_flex } from "gpui-base";
 import { exec, theme, props, shared, setShared, openOverlay, closeOverlay, nextCommand } from "herdr";
 
-const DATA = "onyx-quota.data";  // { [id]: { windows: [{ name, short, used, reset }], error, keychain, missing } }
+const DATA = "onyx-quota.data";  // { [id]: { windows: [{ name, short, used, reset }], balance (USD, prepaid), free: { remaining, limit } | null, error, keychain, missing } }
 const ON = "onyx-quota.on";      // provider ids shown in the strip
 const MODE = "onyx-quota.mode";  // "used" | "left"
 const ALERTS = "onyx-quota.alerts"; // see alerts() — onyx-tabs reads it
@@ -56,6 +56,19 @@ export function parse(json) {
   return out;
 }
 
+// check-openrouter --json -> an entry with the account's balance. No window: prepaid credit has no quota to be a % of.
+export function parseCredit(r) {
+  try {
+    const { balance, free } = JSON.parse(r.stdout);
+    if (typeof balance === "number") return { windows: [], balance, free: free ?? null, error: null };
+  } catch (_) { /* reported below */ }
+  return { windows: [], error: String(r.stderr || "").trim() || "check-openrouter failed" };
+}
+
+const money = (n) => `${n < 0 ? "-" : ""}$${Math.abs(n).toFixed(2)}`;
+// "$9.37 · 1000/1000": balance, then free-model requests left today.
+const credit = (e) => money(e.balance) + (e.free ? ` · ${e.free.remaining}/${e.free.limit}` : "");
+const freeReset = () => (Math.floor(Date.now() / 86400000) + 1) * 86400000; // OpenRouter resets them at 00:00 UTC
 const tightest = (e) => (e?.windows ?? []).reduce((a, w) => (!a || w.used > a.used ? w : a), null);
 
 // The quota snapshot and the providers shown -> what agent tabs warn about:
@@ -103,18 +116,30 @@ function bar(used, width, height, t) {
     .child(div().h(height).w(v > 0 ? Math.max(2, (width * v) / 100) : 0).rounded(height).bg(tone(used, t) ?? t.accent));
 }
 
-// Where node and quota-axi live: Herdr's own PATH often lacks nvm/volta, so ask the login shell once.
+// Where node, quota-axi and the optional check-openrouter live: Herdr's own PATH often lacks nvm/volta, so ask the login shell once.
 let runner = null;
 async function findRunner() {
-  if (runner) return runner;
-  const r = await exec("/bin/sh", ["-c", 'exec "${SHELL:-/bin/zsh}" -lic "command -v node; command -v quota-axi" 2>/dev/null']).catch(() => null);
-  const [node, qa] = (r?.stdout ?? "").split("\n").map(s => s.trim()).filter(s => s.startsWith("/"));
-  runner = node && qa ? [node, qa] : null;
+  if (runner?.quota) return runner;
+  const r = await exec("/bin/sh", ["-c", 'exec "${SHELL:-/bin/zsh}" -lic "command -v node; command -v quota-axi; command -v check-openrouter" 2>/dev/null']).catch(() => null);
+  const found = (r?.stdout ?? "").split("\n").map(s => s.trim()).filter(s => s.startsWith("/"));
+  const bin = (name) => found.find(s => s.endsWith(`/${name}`));
+  runner = { quota: bin("node") && bin("quota-axi") ? [bin("node"), bin("quota-axi")] : null, credit: bin("check-openrouter") };
   return runner;
 }
 
+// OpenRouter's balance comes from check-openrouter when it is installed; everything else from quota-axi.
 async function read(ids, allowKeychain) {
-  const run = await findRunner();
+  const { quota, credit: helper } = await findRunner();
+  const own = Boolean(helper) && ids.includes("openrouter");
+  const rest = own ? ids.filter(id => id !== "openrouter") : ids;
+  const [a, b] = await Promise.all([
+    rest.length ? readQuota(quota, rest, allowKeychain) : {},
+    own ? exec(helper, ["--json"], { timeout: 60000 }).catch(e => ({ stderr: String(e) })).then(r => ({ openrouter: parseCredit(r) })) : {},
+  ]);
+  return { ...a, ...b };
+}
+
+async function readQuota(run, ids, allowKeychain) {
   if (!run) return Object.fromEntries(ids.map(id => [id, { windows: [], error: "quota-axi not found · npm i -g quota-axi" }]));
   const args = [run[1], "--provider", ids.join(","), "--json", "--max-age", "60s"];
   if (allowKeychain) args.push("--allow-keychain-prompt");
@@ -155,13 +180,14 @@ export default class OnyxQuota extends View {
 
   chip(id, t) {
     const p = byId[id], e = shared(DATA)?.[id], top = tightest(e);
-    const tip = `${p.name} — ${!e ? "loading" : e.error ?? e.windows.map(w => `${w.name} ${pct(shown(w.used))} ${word()}${w.reset ? ` · resets ${until(w.reset)}` : ""}`).join("\n")}`;
+    const tip = `${p.name} — ${!e ? "loading" : e.error ?? (e.balance != null ? `${money(e.balance)} credit left${e.free ? `\nFree models ${e.free.remaining}/${e.free.limit} left today · resets ${until(freeReset())}` : ""}` : null) ?? e.windows.map(w => `${w.name} ${pct(shown(w.used))} ${word()}${w.reset ? ` · resets ${until(w.reset)}` : ""}`).join("\n")}`;
     const el = Button.new(`q-${id}`).h_flex().items_center().gap(5).h(22).px(6).rounded(6).flex_shrink_0()
       .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(tip).accessibility_label(tip)
       .on_click(() => openOverlay({ mod: "onyx-quota", props: { view: "overview" }, kind: "popup", width: 400,
         height: 76 + (shared(ON) ?? []).length * 74 }))
       .child(logo(p, 12, t));
     if (!e) return el.child(div().w(52).text_color(t.dim).child("·"));
+    if (e.balance != null) return el.child(div().text_size(11).text_color(t.muted).child(credit(e)));
     if (!top) return el.child(div().size(5).rounded_full().bg(t.ansi3));
     return el.child(bar(top.used, 24, 3, t))
       .child(div().w(28).text_size(11).text_color(tone(top.used, t) ?? t.muted).child(pct(shown(top.used))));
@@ -181,7 +207,7 @@ export default class OnyxQuota extends View {
         .child(ctl("q-refresh", "refresh", this.busy ? "Reading…" : "Refresh · every 2 min", (_e, cx) => this.refresh(cx))
           .when(this.busy, el => el.opacity(0.5)))
         .child(ctl("q-picker", "sliders", "Providers", () => openOverlay({ mod: "onyx-quota", props: { view: "picker" },
-          kind: "popup", width: 280, height: 64 + PROVIDERS.length * 36 }))));
+          kind: "popup", width: 320, height: 64 + PROVIDERS.length * 36 }))));
   }
 
   overview() {
@@ -200,6 +226,12 @@ export default class OnyxQuota extends View {
           .when(Boolean(e?.keychain), el => el.child(Button.new(`allow-${id}`).h(22).px(8).rounded(6).cursor_pointer()
             .bg(t.raised).hover(s => s.bg(t.hover)).text_size(11).child("Allow Keychain")
             .tooltip("Asks macOS once; choose Always Allow").on_click((_e, cx) => this.refresh(cx, false, id))))))
+        .when(e?.balance != null, el => el.child(h_flex().w_full().items_center()
+          .child(div().flex_1().text_size(11.5).text_color(t.muted).child("Credit left"))
+          .child(div().text_size(11.5).font_semibold().child(money(e.balance)))))
+        .when(Boolean(e?.free), el => el.child(h_flex().w_full().items_center()
+          .child(div().flex_1().text_size(11.5).text_color(t.muted).child(`Free models today · resets in ${until(freeReset())}`))
+          .child(div().text_size(11.5).font_semibold().child(`${e.free.remaining}/${e.free.limit}`))))
         .children((e?.windows ?? []).map(w => h_flex().w_full().items_center().gap(8)
           .child(div().w(110).flex_none().truncate().text_size(11.5).text_color(t.muted).child(w.name))
           .child(bar(w.used, 170, 5, t)).child(div().flex_1())
@@ -230,7 +262,7 @@ export default class OnyxQuota extends View {
         .child(div().opacity(v ? 1 : 0.45).child(logo(p, 15, t)))
         .child(div().text_size(12.5).text_color(v ? t.foreground : t.muted).child(p.name))
         .child(div().flex_1())
-        .child(div().text_size(11).text_color(t.dim).child(e?.missing ? "not set up" : top ? pct(shown(top.used)) : ""))
+        .child(div().text_size(11).text_color(t.dim).child(e?.missing ? "not set up" : e?.balance != null ? credit(e) : top ? pct(shown(top.used)) : ""))
         .child(toggle(v))
         .on_click((_e, cx) => {
           const next = v ? on.filter(x => x !== p.id) : [...on, p.id];
