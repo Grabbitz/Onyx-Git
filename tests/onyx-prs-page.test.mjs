@@ -18,7 +18,7 @@ const listed = (n) => ({ number: n, title: `t${n}`, url: "u", state: "OPEN", isD
 
 // A page with one PR (o/r#7) open. `gh` state lives in `w`; `clicks` holds the last drawn handlers by element id.
 async function page({ spaceRepos = {} } = {}) {
-  const w = { calls: [], ran: [], clip: null, shown: true, head: "sha1", check: "FAILURE", viewFails: false, reviewGate: null, clicks: {} };
+  const w = { calls: [], ran: [], clip: null, shown: true, head: "sha1", checkoutHead: "sha1", check: "FAILURE", viewFails: false, reviewGate: null, clicks: {} };
   const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
   const exec = async (cmd, args, opts = {}) => {
     const line = [cmd, ...args].join(" ");
@@ -27,8 +27,11 @@ async function page({ spaceRepos = {} } = {}) {
     if (line.startsWith("gh pr view")) return w.viewFails ? { code: 1, stdout: "", stderr: "offline" } : ok(JSON.stringify({
       headRefName: "feat", baseRefName: "main", headRefOid: w.head, body: "",
       statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: w.check, detailsUrl: "https://github.com/o/r/actions/runs/1/job/2" }] }));
-    if (line.startsWith("gh pr diff")) return ok(`diff --git a/x b/x\n@@ -1 +1 @@\n+${w.head}\n`);
+    if (line.startsWith("gh pr diff")) return ok(`diff --git a/x b/x\n@@ -1 +1 @@\n+${w.head}\n${w.extraDiff ?? ""}`);
     if (line.startsWith("gh run view")) return ok("boom");
+    if (line === "git rev-parse HEAD") return ok(w.checkoutHead + "\n");
+    if (line === "git symbolic-ref --short HEAD") return ok("feat\n");
+    if (line === "git rev-parse --show-toplevel") return ok(opts.cwd + "\n");
     if (line.startsWith("gh repo view")) return spaceRepos[opts.cwd] ? ok(spaceRepos[opts.cwd]) : { code: 1, stdout: "", stderr: "no repo" };
     if (line.startsWith("gh pr review")) { await w.reviewGate; return ok(""); }
     return ok("{}");
@@ -54,7 +57,8 @@ async function page({ spaceRepos = {} } = {}) {
     VirtualListScrollHandle: { new: () => ({}) },
     spaces: () => spaces, panes: () => [], focused: () => ({ space: "s0", cwd: folders[0] }), agents: () => [{ space: "s0", address: "other" }],
     knownAgents: async () => [{ key: "claude", installed: true, run: ["claude"] }],
-    layout: () => ({ id: "view", active: w.shown ? "prs" : "main" }), theme: () => ({}), shared: () => null, setShared: () => {},
+    layout: () => ({ id: "view", active: w.shown ? "prs" : "main" }), theme: () => ({}),
+    shared: (key) => store.get(`shared:${key}`), setShared: (key, value) => store.set(`shared:${key}`, value),
     run: (name, arg) => w.ran.push([name, arg]), window: () => ({ active: true }), readTextFile: async () => null, appHome: () => "", home: () => "/h",
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
   };
@@ -67,7 +71,62 @@ async function page({ spaceRepos = {} } = {}) {
   assert.equal(p.sel?.key, "o/r#7");
   const count = (start) => w.calls.filter((c) => c.startsWith(start)).length;
   const started = () => w.ran.filter(([name]) => name === "tab.new").map(([, arg]) => arg);
-  return { w, p, cx, count, started, note: inputs[1] };
+  return { w, p, cx, count, started, note: inputs[1], link: (value) => env.setShared("onyx-prs.open-worktree", value) };
+}
+
+// A worktree link can open a PR outside the inbox. A list reload and repeated
+// ticks must not replace it or start another agent.
+{
+  const { w, p, cx, started, link } = await page({ spaceRepos: { "/main": "o/r", "/wt": "o/r" } });
+  const pr = { ...p.sel, key: "o/r#19", number: 19 };
+  const target = { id: "s1", on: null, cwd: "/wt", branch: "feat" };
+  link({ at: Date.now(), pr, target, fix: true });
+  p.openWorktreeLink(cx); p.openWorktreeLink(cx);
+  await flush();
+  assert.equal(p.sel.key, "o/r#19");
+  assert.deepEqual(started().map(({ space, folder }) => [space, folder]), [["s1", "/wt"]]);
+  p.load(cx);
+  await flush();
+  assert.equal(p.sel.key, "o/r#19");
+  w.checkoutHead = "older-head";
+  link({ at: Date.now(), pr, target, fix: true });
+  p.openWorktreeLink(cx);
+  await flush();
+  assert.equal(started().length, 1);
+  assert.match(p.note, /isn’t on this PR’s current head/);
+  w.checkoutHead = w.head; w.check = "SUCCESS";
+  link({ at: Date.now(), pr, target, fix: true });
+  p.openWorktreeLink(cx);
+  await flush();
+  assert.equal(started().length, 1);
+  assert.equal(p.note, "No failing checks.");
+}
+
+// Reopening remembers progress; a push clears only the changed file.
+{
+  const { w, p, cx } = await page();
+  w.extraDiff = "diff --git a/y b/y\n@@ -1 +1 @@\n+unchanged\n";
+  p.setTab("code", cx); await flush();
+  p.toggleViewed(0, p.diff, cx);
+  p.toggleViewed(1, p.diff, cx);
+  p.pick(p.sel, cx); await flush();
+  p.setTab("code", cx); await flush();
+  assert.deepEqual([...p.diff.viewed], ["x", "y"]);
+  const old = p.diff;
+  w.head = "new";
+  p.load(cx); await flush();
+  assert.deepEqual([...p.diff.viewed], ["y"]);
+  p.toggleViewed(0, old, cx);
+  assert.deepEqual([...p.diff.viewed], ["y"]);
+  let scrolled;
+  p.dscroll.viewport_size = () => ({ height: 300 });
+  p.dscroll.offset = () => ({ y: 100 });
+  p.dscroll.scroll_to_item = (i) => { scrolled = i; };
+  p.codeFile = 1;
+  p.nextUnviewed(p.diff, cx);
+  assert.deepEqual([p.codeFile, scrolled], [0, 0]);
+  p.toggleViewed(1, p.diff, cx);
+  assert.equal(p.diff.viewed.size, 0);
 }
 
 // ── Refresh reads the open PR again and keeps the tab and a half-written note.

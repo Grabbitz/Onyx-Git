@@ -10,6 +10,7 @@ import { spaces, agents, machines, panes, layout, run, openOverlay, exec, hc, th
 import { place } from "./worktrees.js";
 import { SpaceMenu, openWorktree } from "./menu.js";
 import { Cleanup } from "./cleanup.js";
+import { Dashboard } from "./dashboard.js";
 
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
@@ -47,6 +48,7 @@ export default class Spaces extends View {
     const view = props()?.view;
     if (view === "menu") { this.face = new SpaceMenu(cx); return; }
     if (view === "cleanup") { this.face = new Cleanup(cx); return; }
+    if (view === "dashboard") { this.face = new Dashboard(cx); return; }
     this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)

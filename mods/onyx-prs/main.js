@@ -22,12 +22,15 @@ const VIEW_FIELDS = "number,title,body,state,isDraft,author,headRefName,baseRefN
 const STATES = { open: "is:open", merged: "is:merged", closed: "is:closed", any: "" };
 const SORTS = [["updated", "Recently updated"], ["created", "Newest"], ["size", "Largest change"]];
 const BADGE = "onyx-prs.badge"; // { review, login, at } — toolbar reads this
+const WORKTREE_LINK = "onyx-prs.open-worktree";
 const BINDINGS = "onyx-prs.bindings"; // localStorage: { "owner/name": { login, host } }
 const MAX_CI_LOGS = 6; // failing jobs whose logs Fix CI fetches
 const LIST_CACHE = "onyx-prs.list"; // stale-while-revalidate: paint last list, refresh in background
 const DETAIL_CACHE_MAX = 8;
 
 // ── pure helpers (tests/onyx-prs.test.mjs runs these) ──────────────────────────────────────────
+
+const ghRepo = (pr) => pr.host && pr.host !== "github.com" ? `${pr.host}/${pr.repo}` : pr.repo;
 
 // statusCheckRollup.state -> "pass" | "fail" | "pending" | null
 export function rollup(state) {
@@ -98,7 +101,7 @@ export function parseDetail(json) {
 // `gh` arguments for a review, or null when a comment / change request has no text: nothing is ever
 // posted in your name that you didn't type.
 export function reviewArgs(pr, kind, body) {
-  const args = ["pr", "review", String(pr.number), "-R", pr.repo];
+  const args = ["pr", "review", String(pr.number), "-R", ghRepo(pr)];
   if (kind === "approve") return [...args, "--approve"];
   const text = String(body ?? "").trim();
   return text ? [...args, kind === "changes" ? "--request-changes" : "--comment", "-b", text] : null;
@@ -218,6 +221,7 @@ export default class Prs extends View {
     cx.timer.every(45000, (cx) => { if (this.shown()) this.load(cx, { quiet: true }); });
     cx.timer.every(180000, (cx) => { if (!this.shown()) this.load(cx, { quiet: true }); });
     cx.timer.every(250, (cx) => {
+      if (this.shown()) this.openWorktreeLink(cx);
       if (!this.pendingLoad) return;
       const opts = this.pendingLoad;
       this.pendingLoad = null;
@@ -265,6 +269,14 @@ export default class Prs extends View {
   }
 
   shown() { return findNode(layout(), "view")?.active === "prs"; }
+
+  openWorktreeLink(cx) {
+    const link = shared(WORKTREE_LINK);
+    if (!link) return;
+    setShared(WORKTREE_LINK, null);
+    if (!link.pr || Date.now() - link.at > 10000) return;
+    this.pick(link.pr, cx, link);
+  }
 
   say(text, cx, isErr = false) {
     this.note = text; this.noteErr = isErr; cx.notify();
@@ -394,7 +406,8 @@ export default class Prs extends View {
         this.loadedAt = Date.now();
         this.publishBadge();
         const first = this.groups()[0]?.prs[0] ?? null;
-        const choice = openAfterLoad(Boolean(opts.quiet), this.sel?.key ?? null, this.data, first?.key ?? null);
+        const choice = this.worktreeLink ? { op: "leave" }
+          : openAfterLoad(Boolean(opts.quiet), this.sel?.key ?? null, this.data, first?.key ?? null);
         if (choice.op === "keep") this.sel = this.findPr(choice.key);
         else if (choice.op === "pick" && first) this.pick(first, cx);
         else if (choice.op === "clear") { this.sel = null; this.detail = null; }
@@ -434,14 +447,16 @@ export default class Prs extends View {
     ].filter((g) => g.prs.length);
   }
 
-  pick(pr, cx) {
+  pick(pr, cx, link = null) {
+    this.worktreeLink = link;
     this.sel = pr; this.tab = "summary"; this.diff = null; this.diffReq++; this.compose = null;
     this.codeFile = null; this.collapsed = new Set(); this.dscroll = VirtualListScrollHandle.new();
     const cached = this.detailCache[pr.key];
     this.detail = cached || null; // show last detail instantly when re-opening the same PR
     this.writeListCache();
     cx.notify();
-    cx.spawn((cx) => this.readDetail(pr, cx, true));
+    if (link?.fix && !this.busy.ci) this.fixCI(cx, true);
+    else cx.spawn((cx) => this.readDetail(pr, cx, true));
   }
 
   // Reads a PR's detail and, while it is the open one, shows it: tab, folds and a half-written note stay.
@@ -449,7 +464,7 @@ export default class Prs extends View {
   async readDetail(pr, cx, loud = false) {
     const req = ++this.detailReq;
     this.detailStale = false;
-    const r = await gh(["pr", "view", String(pr.number), "-R", pr.repo, "--json", VIEW_FIELDS]);
+    const r = await gh(["pr", "view", String(pr.number), "-R", ghRepo(pr), "--json", VIEW_FIELDS]);
     const got = r.code === 0 ? parseDetail(r.stdout) : { error: why(r) };
     if (this.sel?.key !== pr.key || req !== this.detailReq) return got;
     if (!got.error) {
@@ -477,7 +492,7 @@ export default class Prs extends View {
     this.diff = this.diff?.files ? { ...this.diff, stale: true, rev } : { loading: true, rev };
     cx.notify();
     cx.spawn(async (cx) => {
-      const r = await gh(["pr", "diff", String(pr.number), "-R", pr.repo, "--color", "never"]);
+      const r = await gh(["pr", "diff", String(pr.number), "-R", ghRepo(pr), "--color", "never"]);
       if (this.sel?.key !== pr.key || req !== this.diffReq) return;
       const at = rev ?? this.detail?.rev ?? null; // opened before the detail came in
       if (r.code !== 0) this.diff = { error: why(r), rev: at };
@@ -486,7 +501,8 @@ export default class Prs extends View {
         const kept = carryFiles(this.diff?.files, files, this.codeFile, this.collapsed);
         this.codeFile = kept.picked; this.collapsed = kept.collapsed;
         // Pushed to while this was loading behind another tab: read again when the Code tab opens.
-        this.diff = { rows: parseDiff(r.stdout), files, raw: r.stdout, rev: at, stale: diffOutdated({ rev: at }, this.detail?.rev) };
+        this.diff = { rows: parseDiff(r.stdout), files, raw: r.stdout, rev: at, stale: diffOutdated({ rev: at }, this.detail?.rev),
+          viewed: this.readViewed(files) };
       }
       cx.notify();
     });
@@ -514,7 +530,7 @@ export default class Prs extends View {
     if (!here || here.toLowerCase() !== pr.repo.toLowerCase()) {
       return this.say(`No space is ${pr.repo}. Copy the command and run it there.`, cx, true);
     }
-    const r = await gh(["pr", "checkout", String(pr.number), "-R", pr.repo], { cwd, on });
+    const r = await gh(["pr", "checkout", String(pr.number), "-R", ghRepo(pr)], { cwd, on });
     if (r.code === 0) this.say(`Checked out #${pr.number} in ${cwd}`, cx);
     else this.say(why(r), cx, true);
   }
@@ -552,7 +568,7 @@ export default class Prs extends View {
     const add = await git(["worktree", "add", "--detach", path], { cwd: repoDir, on, timeout: 600000 });
     if (add.code !== 0) return this.say(why(add), cx, true);
     // gh fetches the PR (forks too) and makes its branch; a branch already checked out elsewhere stays detached.
-    const checkout = ["pr", "checkout", String(pr.number), "-R", pr.repo];
+    const checkout = ["pr", "checkout", String(pr.number), "-R", ghRepo(pr)];
     let r = await gh(checkout, { cwd: path, on, timeout: 600000 });
     if (r.code !== 0 && /already (checked out|used by worktree)/i.test(r.stderr)) r = await gh([...checkout, "--detach"], { cwd: path, on, timeout: 600000 });
     if (r.code !== 0) {
@@ -596,7 +612,7 @@ export default class Prs extends View {
     this.busy.review = null;
     if (r.code === 0) {
       this.say(kind === "approve" ? `Approved #${pr.number}` : kind === "changes" ? `Requested changes on #${pr.number}` : `Commented on #${pr.number}`, cx);
-      if (this.sel?.key === pr.key) this.pick(this.sel, cx); // closes the note, shows the review
+      if (this.sel?.key === pr.key) this.pick(this.sel, cx, this.worktreeLink && { ...this.worktreeLink, fix: false });
       else delete this.detailCache[pr.key]; // you moved on: leave that PR open
     } else this.say(why(r), cx, true);
   }
@@ -606,7 +622,28 @@ export default class Prs extends View {
   // inRepo: the prompt commits and pushes, so it only ever starts in a space of the PR's repo. Read-only
   // reviews work through `gh` and may start in the focused space instead.
   async launchAgent(pr, prompt, name, cx, inRepo = false) {
-    const hit = await this.findSpaceForRepo(pr.repo, this.detail?.head);
+    const link = inRepo && this.worktreeLink;
+    const detail = this.detail;
+    let hit;
+    if (link) {
+      const target = link.target;
+      const matches = async () => {
+        const s = target && spaces().find((s) => s.id === target.id && (s.machine ?? null) === target.on);
+        if (!s || !detail?.rev || detail.head !== target.branch) return false;
+        const cwd = target.cwd, on = target.on;
+        const [head, ref, top] = await Promise.all([
+          git(["rev-parse", "HEAD"], { cwd, on }), git(["symbolic-ref", "--short", "HEAD"], { cwd, on }),
+          git(["rev-parse", "--show-toplevel"], { cwd, on }),
+        ]);
+        return [head, ref, top].every((r) => r.code === 0) &&
+          detail.rev.startsWith(`${head.stdout.trim()}:`) && ref.stdout.trim() === target.branch && top.stdout.replace(/\n$/, "") === cwd;
+      };
+      if (!(await matches())) {
+        return this.say("The linked worktree isn’t on this PR’s current head. Open it and update the branch before starting an agent.", cx, true);
+      }
+      if (this.worktreeLink !== link || !this.shown()) return;
+      hit = target;
+    } else hit = await this.findSpaceForRepo(pr.repo, detail?.head);
     if (inRepo && !hit) {
       cx.write_to_clipboard(prompt);
       return this.say(`No space is ${pr.repo}: prompt copied. Open the repo as a space, then paste it into an agent there.`, cx, true);
@@ -621,6 +658,7 @@ export default class Prs extends View {
       const live = mine.find((a) => a.focused) ?? mine[0];
       argv = (live && list.find((k) => k.key === live.program?.key)?.run) ?? list[0]?.run ?? null;
     } catch { /* no agent list: copy instead */ }
+    if (link && (this.worktreeLink !== link || !this.shown())) return;
     if (!argv || !spaceId) {
       cx.write_to_clipboard(prompt);
       const a = agents().find((x) => x.space === spaceId) ?? (inRepo ? null : agents()[0]);
@@ -634,25 +672,25 @@ export default class Prs extends View {
 
   askAgent(cx) {
     const pr = this.sel;
-    if (pr) cx.spawn((cx) => this.launchAgent(pr, askPrompt(pr), `Review #${pr.number}`, cx));
+    if (pr) cx.spawn((cx) => this.launchAgent(pr, askPrompt({ ...pr, repo: ghRepo(pr) }), `Review #${pr.number}`, cx));
   }
 
   // Runs one agent action at a time per kind; `work` returns the prompt, or null when it said why not.
-  agentAction(kind, cx, work) {
-    const pr = this.sel, d = this.detail;
-    if (!pr || !d || d.error || this.busy[kind]) return;
+  agentAction(kind, cx, work, fresh = false) {
+    const pr = this.sel, d = this.detail, link = this.worktreeLink;
+    if (!pr || (!fresh && (!d || d.error)) || this.busy[kind]) return;
     this.busy[kind] = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         const out = await work(pr, d, cx);
-        if (out && this.sel?.key === pr.key) await this.launchAgent(pr, out.prompt, out.name, cx, true);
+        if (out && this.sel?.key === pr.key && this.worktreeLink === link) await this.launchAgent(pr, out.prompt, out.name, cx, true);
       } finally { this.busy[kind] = false; cx.notify(); }
     });
   }
 
   // Fix CI: the failing jobs' failed-step logs (GitHub Actions; other CI by link) in one prompt.
-  fixCI(cx) {
+  fixCI(cx, linked = false) {
     this.agentAction("ci", cx, async (pr, _shown, cx) => {
       const d = await this.readDetail(pr, cx); // the checks as they are now, not as last drawn
       if (d.error) { this.say(d.error, cx, true); return null; }
@@ -662,22 +700,22 @@ export default class Prs extends View {
       const failures = await Promise.all(failing.slice(0, MAX_CI_LOGS).map(async (c) => {
         const ids = actionsIds(c.url);
         if (!ids) return { ...c, why: "not a GitHub Actions job" };
-        const r = await gh(["run", "view", ...(ids.job ? ["--job", ids.job] : [ids.run]), "-R", pr.repo, "--log-failed"], { timeout: 90000 });
+        const r = await gh(["run", "view", ...(ids.job ? ["--job", ids.job] : [ids.run]), "-R", ghRepo(pr), "--log-failed"], { timeout: 90000 });
         return r.code === 0 && r.stdout.trim() ? { ...c, log: tailLog(r.stdout) } : { ...c, why: r.code === 0 ? "no failed step logged" : why(r) };
       }));
-      return { prompt: ciPrompt(pr, d, failures, failing.length), name: `Fix CI #${pr.number}` };
-    });
+      return { prompt: ciPrompt({ ...pr, repo: ghRepo(pr) }, d, failures, failing.length), name: `Fix CI #${pr.number}` };
+    }, linked);
   }
 
   // Address reviews: every unresolved review thread (and reviews asking for changes) as a checklist.
   addressReviews(cx) {
     this.agentAction("reviews", cx, async (pr, d, cx) => {
       const [owner, name] = pr.repo.split("/");
-      const r = await gh(["api", "graphql", "-f", `query=${THREADS_QUERY}`, "-f", `o=${owner}`, "-f", `n=${name}`, "-F", `p=${pr.number}`]);
+      const r = await gh(["api", "graphql", ...(pr.host ? ["--hostname", pr.host] : []), "-f", `query=${THREADS_QUERY}`, "-f", `o=${owner}`, "-f", `n=${name}`, "-F", `p=${pr.number}`]);
       if (r.code !== 0) { this.say(why(r), cx, true); return null; }
       const found = parseThreads(r.stdout);
       if (!found.threads.length && !found.asks.length) { this.say(`No unresolved review comments on #${pr.number}.`, cx); return null; }
-      return { prompt: reviewPrompt(pr, d, found), name: `Reviews #${pr.number}` };
+      return { prompt: reviewPrompt({ ...pr, repo: ghRepo(pr) }, d, found), name: `Reviews #${pr.number}` };
     });
   }
 
@@ -1036,6 +1074,43 @@ export default class Prs extends View {
     cx.notify();
   }
 
+  progressKey() { return `onyx-prs.viewed.v1:${this.sel.key}`; }
+
+  // Fingerprint the full file patch, not just the rows drawn in the viewer.
+  fileVersion({ text }) {
+    let a = 2166136261, b = 5381;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      a = Math.imul(a ^ c, 16777619);
+      b = Math.imul(b, 33) ^ c;
+    }
+    return `${text.length}:${a >>> 0}:${b >>> 0}`;
+  }
+
+  readViewed(files) {
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(this.progressKey())); } catch { return new Set(); }
+    if (!saved || typeof saved !== "object") return new Set();
+    return new Set(files.filter((f) => Object.hasOwn(saved, f.path) && saved[f.path] === this.fileVersion(f)).map((f) => f.path));
+  }
+
+  toggleViewed(i, diff, cx) {
+    if (this.diff !== diff || diff.stale || !diff.files[i]) return;
+    const path = diff.files[i].path;
+    if (!diff.viewed.delete(path)) diff.viewed.add(path);
+    localStorage.setItem(this.progressKey(), JSON.stringify(Object.fromEntries(
+      diff.files.filter((f) => diff.viewed.has(f.path)).map((f) => [f.path, this.fileVersion(f)]))));
+    cx.notify();
+  }
+
+  nextUnviewed(diff, cx) {
+    if (this.diff !== diff || diff.stale) return;
+    for (let offset = 1; offset <= diff.files.length; offset++) {
+      const i = ((this.codeFile ?? -1) + offset) % diff.files.length;
+      if (!diff.viewed.has(diff.files[i].path)) { this.focusFile(i, cx); return; }
+    }
+  }
+
   codeView(t) {
     const x = this.diff;
     if (!x || x.loading) return v_flex().p(20).gap(10).child(skeleton(t, 200)).child(skeleton(t, 280)).child(skeleton(t, 160));
@@ -1078,7 +1153,9 @@ export default class Prs extends View {
     };
 
     const bar = h_flex().flex_none().px(12).py(6).gap(6).flex_wrap().items_center().border_b_1().border_color(t.border).bg(t.chrome)
-      .child(div().text_size(12).font_semibold().text_color(t.muted).child(`${files.length} file${files.length === 1 ? "" : "s"}`))
+      .child(div().text_size(12).font_semibold().text_color(t.muted).child(x.stale ? "Refreshing diff…" : `${x.viewed.size}/${files.length} viewed`))
+      .when(!x.stale && x.viewed.size < files.length, (e) => e.child(small("code-next-unviewed", "Next unviewed",
+        (_e, cx) => this.nextUnviewed(x, cx), "Jump to the next unviewed file, wrapping at the end")))
       .child(counts(add, del, 11.5))
       .child(div().flex_1())
       .child(small("code-fold", this.collapsed.size ? "Expand all" : "Collapse all", (_e, cx) => this.foldAll(cx)))
@@ -1100,7 +1177,14 @@ export default class Prs extends View {
               .on_click((_e, cx) => { cx.stop_propagation(); this.toggleFile(i, cx); })
               .child(chev(!this.collapsed.has(i), t.dim, 11)))
             .child(div().flex_1().min_w(0).truncate().font_family(MONO).child(f.path.split("/").pop()))
-            .child(counts(f.add, f.del, 10.5));
+            .child(counts(f.add, f.del, 10.5))
+            .when(!x.stale, (e) => e.child(div().id(`viewed-${i}`).size(18).flex_none().flex().items_center().justify_center()
+              .rounded(4).role("button").text_color(x.viewed.has(f.path) ? t.ansi2 : t.muted)
+              .accessibility_label(`${x.viewed.has(f.path) ? "Mark unviewed" : "Mark viewed"}: ${f.path}`)
+              .tooltip(x.viewed.has(f.path) ? "Mark unviewed" : "Mark viewed").hover((s) => s.bg(t.selected))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.toggleViewed(i, x, cx); })
+              .child(x.viewed.has(f.path) ? "✓" : "○")));
         })));
 
     return v_flex().flex_1().min_h(0).min_w(0)

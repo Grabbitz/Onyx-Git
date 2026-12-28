@@ -11,10 +11,13 @@ export function place(s, ps) {
 export const inside = (path, dir) => Boolean(path) && (path === dir || path.startsWith(`${dir}/`));
 
 // `git worktree list --porcelain` -> [{ path, head, branch, main, bare, detached, locked, prunable }]; the main checkout first.
-export function parseWorktrees(text) {
+export function parseWorktrees(text = "") {
   const out = [];
-  for (const block of String(text ?? "").split(/\n\n+/)) {
-    const lines = block.split("\n").filter(Boolean);
+  // With -z even a newline in a directory name is literal.
+  text ??= "";
+  const nul = text.includes("\0");
+  for (const block of text.split(nul ? /\0\0+/ : /\n\n+/)) {
+    const lines = block.split(nul ? "\0" : "\n").filter(Boolean);
     const path = lines.find((l) => l.startsWith("worktree "))?.slice(9);
     if (!path) continue;
     const field = (name) => lines.find((l) => l === name || l.startsWith(`${name} `));
@@ -30,6 +33,26 @@ export function parseWorktrees(text) {
     });
   }
   return out;
+}
+
+// `git status --porcelain=v2 -z --branch --no-renames`. With -z the path is
+// literal, including whitespace; stop at the last metadata separator.
+export function dashboardStatus(text, detached) {
+  const files = [];
+  let upstream = null, counts = null;
+  for (const record of text.split("\0")) {
+    if (record.startsWith("# branch.upstream ")) upstream = record.slice(18);
+    else if (record.startsWith("# branch.ab ")) counts = /^# branch\.ab \+(\d+) -(\d+)$/.exec(record);
+    else if (record.startsWith("? ")) files.push(record.slice(2));
+    else if (record[0] === "1" || record[0] === "u") {
+      const prefix = /^(?:1 (?:[^ ]+ ){7}|u (?:[^ ]+ ){9})/.exec(record);
+      if (prefix) files.push(record.slice(prefix[0].length));
+    }
+  }
+  const sync = detached ? { kind: "detached" } : !upstream ? { kind: "untracked" }
+    : counts ? { kind: "tracking", upstream, ahead: Number(counts[1]), behind: Number(counts[2]) }
+    : { kind: "gone", upstream };
+  return { files, sync };
 }
 
 // `git for-each-ref --format='%(refname:short)%09%(upstream:track)' refs/heads` -> branches whose upstream is gone
@@ -54,7 +77,7 @@ export function classify(trees, { merged = new Set(), gone = new Set(), mergedHe
       : !fresh && (w.branch ? merged.has(w.branch) : mergedHeads.has(w.path)) ? "merged"
       : null;
     const isDirty = !w.prunable && dirty.get(w.path) === true;
-    const preselect = reason != null && !isDirty && !w.locked && !(reason === "merged" && open.has(w.path));
+    const preselect = reason != null && dirty.get(w.path) !== null && !isDirty && !w.locked && !(reason === "merged" && open.has(w.path));
     return { ...w, reason, dirty: isDirty, open: open.has(w.path), finished: reason != null, selectable: !w.locked, preselect };
   }).sort((a, b) => Number(b.finished) - Number(a.finished) || a.path.localeCompare(b.path));
 }

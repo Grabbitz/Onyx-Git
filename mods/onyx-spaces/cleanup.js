@@ -7,13 +7,88 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, theme, spaces, panes, terminals, exec, home, run } from "herdr";
-import { place, inside, parseWorktrees, goneBranches, classify, tilde } from "./worktrees.js";
+import { place, inside, parseWorktrees, dashboardStatus, goneBranches, classify, tilde } from "./worktrees.js";
 
 const MONO = "JetBrains Mono";
 const git = (args, cwd, on, timeout) => exec("git", args, { cwd, on, ...(timeout ? { timeout } : {}) })
   .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
 const why = (r) => String(r.stderr ?? "").trim().split("\n").pop() || `git exit ${r.code}`;
 const lines = (r) => (r?.code === 0 ? r.stdout.split("\n").map((l) => l.trim()).filter(Boolean) : []);
+
+// Both views use the same definition of finished. Only the dashboard needs file names
+// and the main checkout. A failed status is unknown, never a clean checkout.
+export async function inventory(folder, on, { dashboard = false, current = () => true, watch = null } = {}) {
+  if (!folder) throw new Error("This space has no folder.");
+  const command = (args, cwd) => git(args, cwd, on, watch ? 8000 : undefined);
+  const common = await command(["rev-parse", "--path-format=absolute", "--git-common-dir"], folder);
+  if (common.code !== 0) throw new Error(why(common));
+  if (!current()) return null;
+  const repo = common.stdout.replace(/\n$/, "").replace(/\/\.git$/, "");
+  // A missing checkout can let Git discover an enclosing, unrelated repository.
+  if (watch && repo !== folder) throw new Error("The pinned repository is no longer at this path.");
+  const read = (...args) => command(args, repo);
+  const [list, head, track] = await Promise.all([
+    read("worktree", "list", "--porcelain", "-z"),
+    read("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"),
+    read("for-each-ref", "--format=%(refname:short)%09%(upstream:track)", "refs/heads"),
+  ]);
+  if (list.code !== 0) throw new Error(why(list));
+  if (!current()) return null;
+  const all = parseWorktrees(list.stdout);
+  // Only poll pinned checkouts; keep the full ownership boundaries for agent routing.
+  const trees = watch ? all.filter((w) => watch.has(w.path)) : all;
+  const owners = watch ? all.filter((w) => !w.bare && !w.prunable).map((w) => w.path) : null;
+  if (watch && !trees.length) return { repo, base: null, rows: [], owners };
+  let base = head.code === 0 ? head.stdout.trim() : null;
+  if (!base) {
+    for (const ref of ["origin/main", "origin/master", "main", "master"]) {
+      if (!current()) return null;
+      if ((await read("rev-parse", "--verify", "--quiet", ref)).code === 0) { base = ref; break; }
+    }
+  }
+  if (!current()) return null;
+  const live = trees.filter((w) => !w.main && !w.bare && !w.prunable);
+  const dirty = new Map();
+  const scan = dashboard ? trees.filter((w) => !w.bare && !w.prunable) : live;
+  const statuses = async () => {
+    for (let i = 0; i < scan.length && current(); i += 6) {
+      await Promise.all(scan.slice(i, i + 6).map(async (w) => {
+        const r = await command(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "-z",
+          ...(dashboard
+            ? ["--porcelain=v2", "--branch", "--ahead-behind", "--untracked-files=all", "--no-renames"]
+            : ["--porcelain", "--untracked-files=normal"])], w.path);
+        if (r.code !== 0) {
+          w.error = why(r);
+          dirty.set(w.path, null);
+        } else if (dashboard) {
+          Object.assign(w, dashboardStatus(r.stdout, w.detached));
+          dirty.set(w.path, w.files.length > 0);
+        } else dirty.set(w.path, Boolean(r.stdout));
+      }));
+    }
+  };
+  const [merged, heads, baseHead, fresh] = await Promise.all([
+    base ? read("branch", "--format=%(refname:short)", "--merged", base) : null,
+    Promise.all(live.filter((w) => !w.branch && w.head && base).map(async (w) =>
+      (await read("merge-base", "--is-ancestor", w.head, base)).code === 0 ? w.path : null)),
+    base ? read("rev-parse", base) : null,
+    Promise.all(live.filter((w) => w.branch).map(async (w) => {
+      const r = await read("reflog", "show", "-n", "2", "--format=%H", `refs/heads/${w.branch}`);
+      return r.code === 0 && lines(r).length === 1 ? w.branch : null;
+    })),
+    statuses(),
+  ]);
+  if (!current()) return null;
+  const ps = panes(), places = spaces().filter((s) => (s.machine ?? undefined) === on).map((s) => place(s, ps));
+  const rows = classify(trees, {
+    merged: new Set(lines(merged).filter((b) => b !== base?.replace(/^origin\//, ""))),
+    gone: goneBranches(track.stdout), mergedHeads: new Set(heads.filter(Boolean)), dirty,
+    fresh: new Set(fresh.filter(Boolean)), baseHead: baseHead?.code === 0 ? baseHead.stdout.trim() : null,
+    open: new Set(trees.filter((w) => places.some((p) => inside(p, w.path))).map((w) => w.path)),
+  });
+  if (dashboard && trees[0]?.main && !trees[0].bare) rows.unshift(trees[0]);
+  return { repo, base, rows, owners };
+}
 
 export class Cleanup {
   constructor(cx) {
@@ -39,51 +114,11 @@ export class Cleanup {
   }
 
   async read() {
-    if (!this.folder) throw new Error("This space has no folder.");
-    const common = await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], this.folder, this.on);
-    if (common.code !== 0) throw new Error("This space isn't in a git repository.");
-    this.repo = common.stdout.trim().replace(/\/\.git$/, "");
-    const [list, head, track] = await Promise.all([
-      git(["worktree", "list", "--porcelain"], this.repo, this.on),
-      git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], this.repo, this.on),
-      git(["for-each-ref", "--format=%(refname:short)%09%(upstream:track)", "refs/heads"], this.repo, this.on),
-    ]);
-    if (list.code !== 0) throw new Error(why(list));
-    const trees = parseWorktrees(list.stdout);
-    this.base = head.code === 0 ? head.stdout.trim() : await this.firstRef(["origin/main", "origin/master", "main", "master"]);
-    const live = trees.filter((w) => !w.main && !w.bare && !w.prunable);
-    const [merged, heads, dirty, baseHead, fresh] = await Promise.all([
-      this.base ? git(["branch", "--format=%(refname:short)", "--merged", this.base], this.repo, this.on) : null,
-      Promise.all(live.filter((w) => !w.branch && w.head && this.base).map(async (w) =>
-        (await git(["merge-base", "--is-ancestor", w.head, this.base], this.repo, this.on)).code === 0 ? w.path : null)),
-      Promise.all(live.map(async (w) => {
-        const r = await git(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], w.path, this.on);
-        return [w.path, r.code === 0 ? r.stdout.trim() !== "" : null];
-      })),
-      this.base ? git(["rev-parse", this.base], this.repo, this.on) : null,
-      // Branches never committed to: their reflog holds only "branch: Created from …".
-      Promise.all(live.filter((w) => w.branch).map(async (w) => {
-        const r = await git(["reflog", "show", "-n", "2", "--format=%H", `refs/heads/${w.branch}`], this.repo, this.on);
-        return r.code === 0 && lines(r).length === 1 ? w.branch : null;
-      })),
-    ]);
-    const baseBranch = this.base?.replace(/^origin\//, "");
-    const ps = panes(), places = spaces().filter((s) => (s.machine ?? undefined) === this.on).map((s) => place(s, ps));
-    this.rows = classify(trees, {
-      merged: new Set(lines(merged).filter((b) => b !== baseBranch)),
-      gone: goneBranches(track.stdout),
-      mergedHeads: new Set(heads.filter(Boolean)),
-      dirty: new Map(dirty),
-      fresh: new Set(fresh.filter(Boolean)),
-      baseHead: baseHead?.code === 0 ? baseHead.stdout.trim() : null,
-      open: new Set(trees.filter((w) => places.some((p) => inside(p, w.path))).map((w) => w.path)),
-    });
-    this.picked = new Set(this.rows.filter((r) => r.preselect).map((r) => r.path));
-  }
-
-  async firstRef(refs) {
-    for (const ref of refs) if ((await git(["rev-parse", "--verify", "--quiet", ref], this.repo, this.on)).code === 0) return ref;
-    return null;
+    const { repo, base, rows } = await inventory(this.folder, this.on);
+    this.repo = repo;
+    this.base = base;
+    this.rows = rows;
+    this.picked = new Set(rows.filter((r) => r.preselect).map((r) => r.path));
   }
 
   fetch(cx) {
@@ -168,6 +203,7 @@ export class Cleanup {
           .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(tilde(r.path, this.userHome))))
         .when(open, (el) => el.child(chip(on ? "space closes" : "open in a space", t.muted)))
         .when(r.dirty, (el) => el.child(chip("uncommitted changes", t.blocked ?? t.ansi3)))
+        .when(Boolean(r.error), (el) => el.child(chip("status unknown", t.blocked ?? t.ansi3).tooltip(r.error)))
         .when(Boolean(r.locked), (el) => el.child(chip("locked", t.dim)))
         .child(chip(reason[0], reason[1]));
     };
