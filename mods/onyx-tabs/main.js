@@ -18,9 +18,14 @@ const mark = (t, s) => s === "working" ? svg("mods/workspace-chrome/spinner.svg"
   : s === "blocked" ? blockedMark(t)
   : div().size(7).flex_none().rounded_full().bg(t.done);
 
-// The work area is a stack in the layout: the active tab ("main"), or one agent full size ("agent").
+// The work stack switches between the active tab, the focused agent and the Git pages.
 const agentView = () => find(layout(), "view")?.active === "agent";
 const prsView = () => find(layout(), "view")?.active === "prs";
+const worktreeView = () => find(layout(), "view")?.active === "worktrees";
+const pageView = () => prsView() || worktreeView();
+const switchWorktrees = () => {
+  if (find(layout(), "worktrees")) run("layout.select", { stack: "view", child: worktreeView() ? "main" : "worktrees" });
+};
 const switchView = () => run("layout.select", { stack: "view", child: agentView() ? "main" : "agent" });
 
 // How long a tab's agent has been working: 42s, 3:07, 1:02:09 (from tabs-timer).
@@ -50,7 +55,9 @@ export default class Tabs extends View {
     // `onyx-tabs.view` (cmd-shift-a in keys.json) switches between the tabs and the agent view.
     cx.spawn(async (cx) => {
       for (;;) {
-        if (await nextCommand() === "view" && find(layout(), "view")) switchView();
+        const command = await nextCommand();
+        if (command === "view" && find(layout(), "view")) switchView();
+        else if (command === "worktrees") switchWorktrees();
         cx.notify();
       }
     });
@@ -111,8 +118,8 @@ export default class Tabs extends View {
     const here = new Set(spaces().find(s => s.id === f?.space)?.tabs.map(c => c.id) ?? []);
     const moved = f?.pane && this.lastPane && f.pane !== this.lastPane ? ps.find(p => p.pane === f.pane) : null;
     if (f?.pane) this.lastPane = f.pane;
-    // A new tab, shell or mod pane in this space would land behind the Pull requests page: show it.
-    if (prsView() && fresh.some(p => here.has(p.tab) && !isAgent(p))) run("layout.select", { stack: "view", child: "main" });
+    // A new tab, shell or mod pane in this space would land behind a page: show it.
+    if (pageView() && fresh.some(p => here.has(p.tab) && !isAgent(p))) run("layout.select", { stack: "view", child: "main" });
     if (agentView()) {
       const plain = fresh.find(p => here.has(p.tab) && !isAgent(p)) ?? (moved && !isAgent(moved) ? moved : null);
       if (plain) {
@@ -137,7 +144,7 @@ export default class Tabs extends View {
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
           if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });
-          else { if (prsView()) run("layout.select", { stack: "view", child: "main" }); run("tab.select", { id: c.id }); }
+          else { if (pageView()) run("layout.select", { stack: "view", child: "main" }); run("tab.select", { id: c.id }); }
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
@@ -195,12 +202,14 @@ export default class Tabs extends View {
           run("layout.select", { stack: "view", child: prsView() ? "main" : "prs" });
         }, reviewBadge > 0 ? reviewBadge : 0))
         .child(panelButton("issues", "Issues", "data/issues/icons/issue.svg")))
+      .when(Boolean(find(root, "worktrees")), el => el.child(tool("worktrees-open", "Worktree Dashboard", "mods/onyx-tabs/worktrees.svg", worktreeView(), switchWorktrees)))
       .child(sep())
       // Insights opens as a tab: one per space, focused if already open.
       .child(tool("insights-open", "Insights", "mods/insights/insights.svg",
         ps.some(p => p.mod === "insights" && p.focused), () => {
           const open = ps.find(p => p.mod === "insights" && shown.some(c => c.id === p.tab));
           if (!open) return run("tab.new", { name: "Insights", mod: "insights" });
+          if (pageView()) run("layout.select", { stack: "view", child: "main" });
           const zoomed = ps.find(p => p.tab === open.tab && p.zoomed);
           if (zoomed && zoomed.pane !== open.pane) run("pane.zoom", { pane: zoomed.pane });
           run("pane.focus", { pane: open.pane });

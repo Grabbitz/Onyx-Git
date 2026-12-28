@@ -153,6 +153,16 @@
                   },
                   "background": "background",
                   "radius": 8
+                },
+                {
+                  "id": "worktrees",
+                  "type": "block",
+                  "content": {
+                    "mod": "onyx-spaces",
+                    "props": { "view": "dashboard" }
+                  },
+                  "background": "background",
+                  "radius": 8
                 }
               ],
               "active": "main"
