@@ -22,7 +22,7 @@ Left to right, top to bottom:
 - **Quota** polls once per 2 min: `node quota-axi --provider <enabled> --json --max-age 60s`. First run enables every provider quota-axi reports as set up. Hover a chip for every window with its reset countdown; click for the overview popup (400px wide, providers sorted by their tightest window, each window a 170×5 bar); a provider whose read needs the Keychain shows **Allow Keychain**, which re-reads it with `--allow-keychain-prompt`. The settings popup lists every provider with a switch and its tightest %, and a Used/Left segmented control; the mode changes every number and bar, colours always follow % used.
 - **Side panel buttons** run `layout.select {stack: "panel-body", child}` + `layout.show {id: "panel"}`, or `layout.hide` when already open. Pull requests and Worktrees toggle their own pages in the `view` stack (a tab click or a new tab goes back to `main`); Insights focuses this space's Insights tab or opens one (`tab.new {mod: "insights"}`).
 - **Worktree Dashboard**: the `worktrees` page in the `view` stack lists checkouts for the active Space’s repo. It uses the same finished-worktree rules as Clean up, with additional filters for working agents, attention, and overlapping uncommitted file paths. Branches open a Space, changes open the Changes diff, and PR/CI actions open the relevant pull request.
-- Keys (`layout:onyx-git`): `cmd-shift-b` t3-chrome.sidebar, `cmd-shift-a` onyx-tabs.view, `cmd-alt-b` layout.toggle:panel, `cmd-shift-s` t3-focus.settle, `cmd-shift-w` onyx-tabs.worktrees.
+- Keys (`layout:onyx-git`): `cmd-shift-b` t3-chrome.sidebar, `cmd-shift-a` onyx-tabs.view, `cmd-alt-b` layout.toggle:panel, `cmd-shift-s` t3-focus.settle.
 
 ## Built from
 
