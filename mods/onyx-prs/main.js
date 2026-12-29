@@ -6,11 +6,12 @@
 // Check out in worktree opens the PR as its own space.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, TextView, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, spaces, panes, focused, layout, theme, shared, setShared, run, agents, knownAgents, window, readTextFile, appHome, home } from "herdr";
+import { exec, spaces, panes, focused, layout, theme, shared, setShared, run, agents, knownAgents, window, readTextFile, appHome, home, props } from "herdr";
 import { parseDiff, splitDiff, visibleRows, diffOutdated, carryFiles, langOf, tokens } from "./diff.js";
 import { THREADS_QUERY, actionsIds, tailLog, parseThreads, askPrompt, ciPrompt, reviewPrompt, diffPrompt } from "./agentic.js";
-import { parseAccounts, activeLogin, boundMismatch, bindRepo } from "./accounts.js";
+import { BINDINGS, parseAccounts, activeLogin, boundMismatch, bindRepo } from "./accounts.js";
 import { worktreeRoot, repoName, prWorktreePath } from "./worktree.js";
+import { IssueFlow, issueLauncher } from "./issues-view.js";
 
 const FIELDS = "number title url state isDraft merged additions deletions changedFiles createdAt updatedAt author{login} " +
   "repository{nameWithOwner} labels(first:8){nodes{name color}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
@@ -23,7 +24,6 @@ const STATES = { open: "is:open", merged: "is:merged", closed: "is:closed", any:
 const SORTS = [["updated", "Recently updated"], ["created", "Newest"], ["size", "Largest change"]];
 const BADGE = "onyx-prs.badge"; // { review, login, at } — toolbar reads this
 const WORKTREE_LINK = "onyx-prs.open-worktree";
-const BINDINGS = "onyx-prs.bindings"; // localStorage: { "owner/name": { login, host } }
 const MAX_CI_LOGS = 6; // failing jobs whose logs Fix CI fetches
 const LIST_CACHE = "onyx-prs.list"; // stale-while-revalidate: paint last list, refresh in background
 const DETAIL_CACHE_MAX = 8;
@@ -178,6 +178,9 @@ const skeleton = (t, w) => div().h(10).w(w).rounded(4).bg(t.hover ?? t.border);
 
 export default class Prs extends View {
   init(_props, cx) {
+    const options = props();
+    if (options?.issueLauncher) { this.issueLauncher = true; return; }
+    if (options?.issueFlow) { this.issueFlow = new IssueFlow(options.issueFlow, options.overlay, cx); return; }
     this.data = null; this.loading = false; this.err = ""; this.note = ""; this.noteErr = false;
     this.sort = localStorage.getItem("onyx-prs.sort") ?? "updated";
     this.state = localStorage.getItem("onyx-prs.state") ?? "open";
@@ -1204,7 +1207,13 @@ export default class Prs extends View {
           .child(Scrollbar.vertical("prs-diff").absolute().inset_0())));
   }
 
+  close() {
+    if (this.issueFlow) this.issueFlow.closed = true;
+  }
+
   render(_cx) {
+    if (this.issueLauncher) return issueLauncher();
+    if (this.issueFlow) return this.issueFlow.render();
     const t = theme();
     // Never call load()/cx.notify() here — Herdr rejects notify during render.
     // Queue a refresh; the 250 ms timer in init() runs it.

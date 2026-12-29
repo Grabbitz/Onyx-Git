@@ -1,6 +1,8 @@
 // gh accounts and per-repo bindings for the PR page's account switcher.
 // Pure (no Herdr imports): tests/onyx-prs.test.mjs loads it as text.
 
+export const BINDINGS = "onyx-prs.bindings"; // localStorage: { "owner/name": { login, host } }
+
 // `gh auth status --json hosts`, or its text on an older gh -> [{ host, login, active, ok }].
 export function parseAccounts(out) {
   const text = String(out ?? "").trim();

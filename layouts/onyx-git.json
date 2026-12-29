@@ -191,10 +191,20 @@
                     },
                     {
                       "id": "issues",
-                      "type": "block",
-                      "content": {
-                        "mod": "issues"
-                      }
+                      "type": "column",
+                      "children": [
+                        {
+                          "id": "issue-launcher",
+                          "type": "block",
+                          "content": { "mod": "onyx-prs", "props": { "issueLauncher": true } },
+                          "size": { "px": 40 }
+                        },
+                        {
+                          "id": "issue-list",
+                          "type": "block",
+                          "content": { "mod": "issues" }
+                        }
+                      ]
                     }
                   ],
                   "active": "files"

@@ -57,7 +57,7 @@ async function page({ spaceRepos = {} } = {}) {
     VirtualListScrollHandle: { new: () => ({}) },
     spaces: () => spaces, panes: () => [], focused: () => ({ space: "s0", cwd: folders[0] }), agents: () => [{ space: "s0", address: "other" }],
     knownAgents: async () => [{ key: "claude", installed: true, run: ["claude"] }],
-    layout: () => ({ id: "view", active: w.shown ? "prs" : "main" }), theme: () => ({}),
+    layout: () => ({ id: "view", active: w.shown ? "prs" : "main" }), theme: () => ({}), props: () => ({}),
     shared: (key) => store.get(`shared:${key}`), setShared: (key, value) => store.set(`shared:${key}`, value),
     run: (name, arg) => w.ran.push([name, arg]), window: () => ({ active: true }), readTextFile: async () => null, appHome: () => "", home: () => "/h",
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
